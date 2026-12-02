@@ -764,6 +764,49 @@ mod tests {
         (tile, dc)
     }
 
+    /// Backfill sidecars come straight from the network; live ones the columns
+    /// tile fetched come forwarded, to be persisted.
+    #[test]
+    fn fetched_columns_are_readable_through_both_readers() {
+        let directory = TempDir::new().unwrap();
+        let mut rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
+        let caches = [
+            TCache::producer(TCacheId::ControlProcessing, 1 << 16),
+            TCache::producer(TCacheId::ControlSlot, 1 << 16),
+            TCache::producer(TCacheId::NetworkProcessing, 1 << 16),
+            TCache::producer(TCacheId::BoundaryProcessing, 1 << 16),
+            TCache::producer(TCacheId::ProposedColumns, 1 << 12),
+        ];
+        let tcaches = TCacheTable::from_iter(
+            caches.iter().chain([&rpc_columns]).map(|producer| producer.cache_ref()),
+        );
+        let mut tile = StorageTile::new(
+            tcaches,
+            TCache::producer(TCacheId::StorageDelivery, 1 << 16),
+            BeaconStateOwner::empty_test(0).reader(),
+            0,
+            Arc::new(SpecConfig::mainnet()),
+            directory.path().to_str().unwrap().to_owned(),
+            true,
+            &[],
+        )
+        .unwrap();
+        tile.open_tcaches().unwrap();
+
+        let mut columns = TCacheReader::new(tcaches);
+        columns.open_forwarder(TileId::Columns, TCacheId::RpcColumns, TReadMode::Sliding).unwrap();
+        let mut reservation = rpc_columns.reserve(7, false).unwrap();
+        reservation.write_all(b"sidecar").unwrap();
+        reservation.flush().unwrap();
+        let produced = reservation.read();
+        let fetched = columns.acquire(produced);
+
+        let backfill = tile.reader.acquire(produced);
+        assert_eq!(backfill.buffer().unwrap().0, b"sidecar");
+        let persisted = tile.persist_reader.acquire(fetched.to_read());
+        assert_eq!(persisted.buffer().unwrap().0, b"sidecar");
+    }
+
     #[test]
     fn idle_storage_follows_the_data_columns_floor_without_persist_events() {
         let directory = TempDir::new().unwrap();

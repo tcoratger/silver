@@ -28,6 +28,7 @@ struct GossipPublications {
     observer: SpineAdapter<SilverSpine>,
     incoming: TProducer,
     rpc: TProducer,
+    rpc_columns: TProducer,
     boundary: TProducer,
     payload: TCacheRead,
     outbound: TCacheReader,
@@ -128,6 +129,7 @@ impl GossipPublications {
             observer,
             incoming,
             rpc,
+            rpc_columns,
             boundary,
             payload,
             outbound,
@@ -202,6 +204,18 @@ fn write_bytes(producer: &mut TProducer, bytes: &[u8]) -> TCacheRead {
     reservation.write_all(bytes).unwrap();
     reservation.flush().unwrap();
     reservation.read()
+}
+
+/// Sidecars the columns tile fetched reach this tile by handle.
+#[test]
+fn fetched_columns_forwarded_by_the_columns_tile_are_readable() {
+    let mut rig = GossipPublications::attach(GossipTopic::BeaconBlock, b"block");
+    let mut columns = TCacheReader::new(*rig.controller.reader.table());
+    columns.open_forwarder(TileId::Columns, TCacheId::RpcColumns, TReadMode::Sliding).unwrap();
+    let fetched = columns.acquire(write_bytes(&mut rig.rpc_columns, b"sidecar"));
+
+    let read = rig.controller.reader.acquire(fetched.to_read());
+    assert_eq!(read.buffer().unwrap().0, b"sidecar");
 }
 
 #[test]

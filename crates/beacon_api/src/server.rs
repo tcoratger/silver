@@ -1790,6 +1790,8 @@ mod tests {
         requests: Vec<BeaconApiRequest>,
         /// Stands in for the boundary tile's producer handlers publish into.
         submissions: TProducer,
+        /// Stands in for the network's ring of fetched columns.
+        rpc_columns: TProducer,
         /// Stands in for the PBS client: each request id, path and body
         /// handed to it.
         sidecar: Vec<(u64, SidecarCall, Vec<u8>)>,
@@ -1811,17 +1813,21 @@ mod tests {
             let local_enr = Enr::empty(keypair.secret_key()).unwrap();
             let cache = TCache::producer(TCacheId::StorageDelivery, 1 << 16);
             let submissions = TCache::producer(TCacheId::BoundaryProcessing, 1 << 20);
+            let rpc_columns = TCache::producer(TCacheId::RpcColumns, 1 << 16);
             let tcaches = TCacheTable::from_iter(
                 [
                     TCacheId::ControlProcessing,
                     TCacheId::NetworkProcessing,
                     TCacheId::ControlSlot,
                     TCacheId::BeaconStateHandoff,
-                    TCacheId::RpcColumns,
                 ]
                 .map(|id| TCache::producer(id, 1 << 16).cache_ref())
                 .into_iter()
-                .chain([cache.cache_ref(), submissions.cache_ref()]),
+                .chain([
+                    cache.cache_ref(),
+                    submissions.cache_ref(),
+                    rpc_columns.cache_ref(),
+                ]),
             );
             let mut api = BeaconApi::new(
                 readiness.registry(),
@@ -1847,6 +1853,7 @@ mod tests {
                 served: cache,
                 requests: Vec::new(),
                 submissions,
+                rpc_columns,
                 sidecar: Vec::new(),
                 forwarded: Vec::new(),
                 preferences: Vec::new(),
@@ -1943,6 +1950,22 @@ mod tests {
     ) -> (T, T) {
         pump_until(server, msg, |_| first.is_finished() && second.is_finished());
         (first.join().unwrap(), second.join().unwrap())
+    }
+
+    /// Sidecars the columns tile fetched reach this tile by handle.
+    #[test]
+    fn fetched_columns_forwarded_by_the_columns_tile_are_readable() {
+        let binds = [Bind::parse("127.0.0.1:0")];
+        let mut server = Server::new(TokenRange::new(0, 8), &binds, 4, LONG_TIMEOUT);
+        let mut columns = TCacheReader::new(*server.api.reader.table());
+        columns.open_forwarder(TileId::Columns, TCacheId::RpcColumns, TReadMode::Sliding).unwrap();
+        let mut reservation = server.rpc_columns.reserve(7, true).unwrap();
+        reservation.write_all(b"sidecar").unwrap();
+        reservation.flush().unwrap();
+        let fetched = columns.acquire(reservation.read());
+
+        let read = server.api.reader.acquire(fetched.to_read());
+        assert_eq!(read.buffer().unwrap().0, b"sidecar");
     }
 
     /// Connection tokens must stay inside this server's share of the loop and
