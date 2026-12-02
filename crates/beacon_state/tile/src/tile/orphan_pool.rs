@@ -16,7 +16,7 @@ impl BeaconStateTile {
     #[timed]
     pub(super) fn clear_finalized_held(&mut self, finalized_slot: u64) {
         silver_log::debug!(
-            orphan_parents = self.pending_blocks.waiting.iter().count(),
+            orphan_parents = self.pending_blocks.blockers().count(),
             finalized_slot,
             "clear held blocks at finalization"
         );
@@ -132,7 +132,7 @@ impl BeaconStateTile {
     }
 
     fn replay_blocked(&mut self, blocker: BlockBlocker, producers: &mut Producers) {
-        for child in self.pending_blocks.waiting.unblock(&blocker) {
+        for child in self.pending_blocks.unblock(&blocker) {
             self.replay_pending_block(blocker, child, producers);
         }
     }

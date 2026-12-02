@@ -807,7 +807,7 @@ fn envelope_lapped_awaiting_its_verdict_is_fetched_again() {
     rig.sync_needs();
 
     let verdict = EnvelopeBlocker::Verdict(root);
-    let lapped = rig.tile.pending_envelopes.waiting.unblock(&verdict).next();
+    let lapped = rig.tile.pending_envelopes.unblock(&verdict);
     let Some(Unblocked::Ready(Pending { meta, .. })) = lapped else { panic!("awaits its verdict") };
     rig.tile.on_envelope_verdict(
         root,

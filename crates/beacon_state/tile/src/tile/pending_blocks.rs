@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot, StateId};
 use silver_common::{
     BlockSource, BroadcastValidation, LOCAL_GOSSIP_STREAM_ID, NewGossipMsg, P2pStreamId,
-    PayloadValidationStatus, Pending, TRead, Waiting, hex32,
+    PayloadValidationStatus, Pending, TRead, Unblocked, Waiting, hex32,
 };
 use silver_config::PendingBounds;
 
@@ -101,7 +101,7 @@ pub(super) enum StagedVerdict {
 /// a parent's import or its payload; staged blocks wait on their data columns.
 /// A staged root is in at most one of `staged` / `available` at rest.
 pub(super) struct PendingBlocks {
-    pub(super) waiting: Waiting<BlockBlocker, BlockMeta>,
+    waiting: Waiting<BlockBlocker, BlockMeta>,
     max_parents: usize,
     max_payload_parents: usize,
     staged: FxHashMap<B256, StagedBlock>,
@@ -178,6 +178,22 @@ impl PendingBlocks {
         for (blocker, slot) in emptied {
             expired(blocker, slot);
         }
+    }
+
+    pub(super) fn unblock(
+        &mut self,
+        blocker: &BlockBlocker,
+    ) -> impl Iterator<Item = Unblocked<BlockMeta>> + use<> {
+        self.waiting.unblock(blocker)
+    }
+
+    pub(super) fn blockers(&self) -> impl Iterator<Item = &BlockBlocker> {
+        self.waiting.iter().map(|(blocker, _)| blocker)
+    }
+
+    #[cfg(test)]
+    pub(super) fn len_of(&self, blocker: &BlockBlocker) -> usize {
+        self.waiting.waiting_on(blocker).len()
     }
 
     fn drop_children(&mut self, parent_root: &B256) {

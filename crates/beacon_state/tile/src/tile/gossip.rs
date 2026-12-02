@@ -1432,7 +1432,11 @@ impl BeaconStateTile {
             }
             return;
         }
-        self.release_el_verified_envelope(block_root, pending, valid, producers);
+        if valid {
+            self.release_el_verified_envelope(block_root, pending, producers);
+        } else {
+            self.settle_judged_payload(block_root, producers);
+        }
     }
 
     /// `da_required` is a mode, not an event: once it turns off, every
@@ -1451,13 +1455,14 @@ impl BeaconStateTile {
     ) {
         let columns = EnvelopeBlocker::ColumnsAvailable(block_root);
         debug_assert!(self.envelope_met(columns));
-        for envelope in self.pending_envelopes.waiting.unblock(&columns) {
-            match envelope {
-                Unblocked::Ready(pending) => {
-                    self.release_el_verified_envelope(block_root, pending, true, producers)
-                }
-                Unblocked::Lost(meta) => self.refetch_lapped_envelope(block_root, meta, producers),
+        match self.pending_envelopes.unblock(&columns) {
+            Some(Unblocked::Ready(pending)) => {
+                self.release_el_verified_envelope(block_root, pending, producers)
             }
+            Some(Unblocked::Lost(meta)) => {
+                self.refetch_lapped_envelope(block_root, meta, producers)
+            }
+            None => {}
         }
     }
 
@@ -1489,29 +1494,28 @@ impl BeaconStateTile {
         self.pending_envelopes.request(block_root, meta.slot, producers);
     }
 
-    /// The spec stores a payload only once the EL has verified it, SYNCING and
-    /// ACCEPTED optimistically, so it counts as verified from here on. One that
-    /// failed execution is verified too: it is judged, so its copies and votes
-    /// meet that verdict instead of fetching it again.
     fn release_el_verified_envelope(
         &mut self,
         block_root: B256,
         envelope: Pending<EnvelopeMeta>,
-        announce: bool,
         producers: &mut Producers,
     ) {
         let Pending { read, meta } = envelope;
+        let source = meta.arrival.source();
+        Self::emit_envelope_available(&read, source, meta.slot, block_root, true, producers);
+        self.settle_judged_payload(block_root, producers);
+        self.promote_unknown_root_votes(producers);
+    }
+
+    /// The spec stores a payload only once the EL has verified it, SYNCING and
+    /// ACCEPTED optimistically, so it counts as verified from here on. One that
+    /// failed execution is verified too: it is judged, so its copies and votes
+    /// meet that verdict instead of fetching it again.
+    fn settle_judged_payload(&mut self, block_root: B256, producers: &mut Producers) {
         self.fork_choice.mark_payload_verified(&block_root);
-        if announce {
-            let source = meta.arrival.source();
-            Self::emit_envelope_available(&read, source, meta.slot, block_root, true, producers);
-        }
         debug_assert!(self.met(BlockBlocker::ParentPayloadVerified(block_root)));
         self.drain_awaiting_payload(block_root, producers);
         self.recompute_head(|event| producers.produce(event));
-        if announce {
-            self.promote_unknown_root_votes(producers);
-        }
     }
 
     fn emit_envelope_available(
@@ -1698,7 +1702,7 @@ impl BeaconStateTile {
     pub(super) fn drain_pending_envelope(&mut self, block_root: B256, producers: &mut Producers) {
         let imported = EnvelopeBlocker::BlockImported(block_root);
         debug_assert!(self.envelope_met(imported));
-        for envelope in self.pending_envelopes.waiting.unblock(&imported) {
+        if let Some(envelope) = self.pending_envelopes.unblock(&imported) {
             self.check_parked_envelope(block_root, envelope, producers);
         }
     }

@@ -935,7 +935,7 @@ impl BeaconStateTile {
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => {
                         let verdict = EnvelopeBlocker::Verdict(r.block_root);
-                        let mut envelope = self.pending_envelopes.waiting.unblock(&verdict).next();
+                        let mut envelope = self.pending_envelopes.unblock(&verdict);
                         if r.rejects_body() &&
                             let Some(envelope) = envelope.take()
                         {

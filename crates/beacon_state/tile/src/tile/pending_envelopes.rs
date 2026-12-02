@@ -1,7 +1,7 @@
 use flux::spine::SpineProducers;
 use silver_beacon_state_data::{B256, Slot};
 use silver_common::{
-    BlockSource, Pending, SyncNeed, TRead, Waiting, hex32,
+    BlockSource, Pending, SyncNeed, TRead, Unblocked, Waiting, hex32,
     ssz_view::{
         ExecutionPayloadEnvelopeView as Envelope,
         SignedExecutionPayloadEnvelopeView as SignedPayload,
@@ -73,7 +73,7 @@ impl From<BlockSource> for EnvelopeArrival {
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served.
 pub(super) struct PendingEnvelopes {
-    pub(super) waiting: Waiting<EnvelopeBlocker, EnvelopeMeta>,
+    waiting: Waiting<EnvelopeBlocker, EnvelopeMeta>,
 }
 
 impl PendingEnvelopes {
@@ -89,6 +89,7 @@ impl PendingEnvelopes {
         blocker: EnvelopeBlocker,
         pending: Pending<EnvelopeMeta>,
     ) -> bool {
+        debug_assert!(self.waiting.waiting_on(&blocker).is_empty());
         if !self.waiting.park(blocker, pending) {
             silver_log::warn!(
                 block = hex32(&blocker.root()),
@@ -98,6 +99,10 @@ impl PendingEnvelopes {
             return false;
         }
         true
+    }
+
+    pub(super) fn unblock(&mut self, blocker: &EnvelopeBlocker) -> Option<Unblocked<EnvelopeMeta>> {
+        self.waiting.unblock(blocker).next()
     }
 
     pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {

@@ -205,8 +205,8 @@ fn make_tile_with_producers(
 }
 
 fn orphan_parents(tile: &BeaconStateTile) -> usize {
-    let waiting = tile.pending_blocks.waiting.iter();
-    waiting.filter(|(blocker, _)| matches!(blocker, BlockBlocker::ParentImported(_))).count()
+    let blockers = tile.pending_blocks.blockers();
+    blockers.filter(|blocker| matches!(blocker, BlockBlocker::ParentImported(_))).count()
 }
 
 /// Publish a minimal block (slot at offset 100) into `producer` and wrap it
@@ -2513,7 +2513,7 @@ fn duplicate_orphan_not_rebuffered() {
     buffer(&mut tile, &mut gp, &mut adapter.producers);
     assert_eq!(orphan_parents(&tile), 1, "same parent");
     assert_eq!(
-        tile.pending_blocks.waiting.waiting_on(&BlockBlocker::ParentImported(parent)).len(),
+        tile.pending_blocks.len_of(&BlockBlocker::ParentImported(parent)),
         1,
         "duplicate block_root dropped"
     );
@@ -2533,7 +2533,7 @@ fn duplicate_payload_orphan_not_rebuffered() {
         tile.buffer_awaiting_payload(parent, block_root, slot, pending, &mut adapter.producers);
     }
     assert_eq!(
-        tile.pending_blocks.waiting.waiting_on(&BlockBlocker::ParentPayloadVerified(parent)).len(),
+        tile.pending_blocks.len_of(&BlockBlocker::ParentPayloadVerified(parent)),
         1,
         "duplicate block_root dropped"
     );
@@ -5562,13 +5562,9 @@ fn pruned_staged_block_takes_its_children() {
     forks.tile.maybe_finalize();
 
     assert!(!forks.tile.pending_blocks.is_staged(&S2_ROOT), "S2 dropped with F2");
-    assert!(
-        forks
-            .tile
-            .pending_blocks
-            .waiting
-            .waiting_on(&BlockBlocker::ParentImported(S2_ROOT))
-            .is_empty(),
+    assert_eq!(
+        forks.tile.pending_blocks.len_of(&BlockBlocker::ParentImported(S2_ROOT)),
+        0,
         "its child goes with it"
     );
 }
