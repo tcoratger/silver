@@ -14,9 +14,9 @@ use silver_common::{
     BeaconApiResponse, BidPolicy, BlockStage, EngineFcuResp, EngineGetPayloadResp,
     EngineNewPayloadResp, EnginePreparePayloadResp, EngineReq, GossipTopic, HeadChange,
     LOCAL_GOSSIP_STREAM_ID, LocalGossipFailure, LocalGossipResult, MessageId, NodeId, P2pStreamId,
-    PayloadResolution, PayloadValidationStatus, PeerEvent, PoolChange, ProduceBlockFailure,
-    ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId, TCacheProducer, TCacheRead,
-    TCacheReader, TCacheTable, TProducer, block_root_fulu,
+    PayloadResolution, PayloadValidationStatus, PeerEvent, Pending, PoolChange,
+    ProduceBlockFailure, ProposerPreparation, StreamProtocol, SyncNeed, TCache, TCacheId,
+    TCacheProducer, TCacheRead, TCacheReader, TCacheTable, TProducer, block_root_fulu,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
         ATTESTATION_DATA_SIZE, AttestationView, BEACON_BLOCK_BODY_FIXED, BYTES_PER_KZG_COMMITMENT,
@@ -2539,6 +2539,31 @@ fn duplicate_payload_orphan_not_rebuffered() {
     );
 }
 
+/// Orphans and payload waiters have their own key caps, so a full orphan
+/// pool leaves room for a block waiting on its parent's payload.
+#[test]
+fn payload_waiters_are_not_crowded_out_by_orphans() {
+    let (mut tile, mut gp, _rp, _spine, mut adapter) = tile_with_producers(200);
+    seed_tile(&mut tile, 4, 10);
+    let cap = tile.pending_bounds.max_parents;
+    for i in 0..cap as u64 {
+        buffer_orphan_idx(&mut tile, &mut gp, &mut adapter.producers, i);
+    }
+    assert_eq!(orphan_parents(&tile), cap);
+
+    let (parent, block_root) = (root_with(u64::MAX, 0x00), root_with(u64::MAX, 0xFF));
+    let slot = tile.head_state_slot() + 1;
+    let pending = gossip_pending(&mut tile, &mut gp, slot);
+    assert!(tile.buffer_awaiting_payload(
+        parent,
+        block_root,
+        slot,
+        pending,
+        &mut adapter.producers
+    ));
+    assert_eq!(tile.pending_blocks.len_of(&BlockBlocker::ParentPayloadVerified(parent)), 1);
+}
+
 // ── gossip handlers ──
 
 #[test]
@@ -3710,6 +3735,60 @@ fn vote_on_an_unseen_payload_requests_the_envelope() {
         }
     });
     assert_eq!(verdicts, [(MessageId { id: [0x88; 20] }, Err(LocalGossipFailure::Unverifiable))]);
+}
+
+/// A verdict that lands before the columns leaves the payload unverified, so
+/// a vote on it stays buffered until the columns release the envelope.
+#[test]
+fn column_release_promotes_votes_on_the_payload() {
+    let spec = SpecConfig { gloas_fork_epoch: 0, ..SpecConfig::mainnet() };
+    let (mut tile, mut gp, mut rp, _spine, mut adapter) =
+        tile_with_producers_on(31, BeaconState::empty_test(0), spec);
+    seed_tile_with_keys(&mut tile, 128, 0);
+
+    let unseen = [0x42; 32];
+    tile.fork_choice.on_block(BlockImport {
+        bid_block_hash: unseen,
+        payload_verified: false,
+        is_gloas: true,
+        ..anchor_child(unseen, tile.last_applied)
+    });
+    let (mut payload_present, subnet) = batched_att(&tile, 0, 0);
+    payload_present[24] = 1;
+    payload_present[32..64].copy_from_slice(&unseen);
+    let fork_version =
+        tile.spec.fork_version_at(SingleAttestationView::target_epoch(&payload_present));
+    let domain = bls::compute_domain(
+        bls::DOMAIN_BEACON_ATTESTER,
+        fork_version,
+        &seed_immutable(&tile).genesis_validators_root,
+    );
+    let data_root =
+        ssz_hash::hash_attestation_data(SingleAttestationView::data(&payload_present).as_bytes());
+    payload_present[144..240]
+        .copy_from_slice(&test_signing::sign(0, &bls::compute_signing_root(&data_root, &domain)));
+    let slot = SingleAttestationView::slot(&payload_present);
+    tile.unknown_root_votes.on_slot(slot);
+    let message = gossip_att_msg(&mut gp, &payload_present, subnet);
+    tile.defer_vote(message, &mut adapter.producers);
+    tile.flush_votes(&mut adapter.producers);
+    let buffered = |tile: &BeaconStateTile| {
+        tile.unknown_root_votes.next_with_known_block(0, |root| *root == unseen).is_some()
+    };
+    assert!(buffered(&tile));
+
+    // The verdict found the payload's columns still owed.
+    let read = tile.reader.acquire(rpc_envelope(&mut rp, unseen));
+    let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Gossip };
+    let columns = EnvelopeBlocker::ColumnsAvailable(unseen);
+    assert!(tile.pending_envelopes.park(columns, Pending { read, meta }));
+    tile.on_payload_verdict(&unseen, None, PayloadValidationStatus::Valid, |_| {});
+    tile.promote_unknown_root_votes(&mut adapter.producers);
+    assert!(buffered(&tile), "the verdict alone leaves the payload unverified");
+
+    tile.handle_data_columns_available(unseen, slot, &mut adapter.producers);
+    assert!(tile.fork_choice.is_payload_verified(&unseen));
+    assert!(!buffered(&tile), "the column release promotes the vote");
 }
 
 /// A local aggregate is told apart the same way: a gossip IGNORE it cannot

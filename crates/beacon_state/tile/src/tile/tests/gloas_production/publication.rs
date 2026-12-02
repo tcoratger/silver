@@ -776,6 +776,28 @@ fn verified_envelope_reaches_the_el_before_its_columns_arrive() {
     assert!(rig.tile.fork_choice.is_payload_verified(&root));
 }
 
+/// `da_required` turning off is no event, so the sync update that turns it
+/// off releases every envelope waiting on columns.
+#[test]
+fn envelope_waiting_on_columns_is_released_once_da_is_not_required() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
+    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&signed),
+    );
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(rig.tile.pending_envelopes.holds(&root), "waits on columns");
+
+    rig.tile.on_attach(&mut rig.adapter);
+    rig.tile.consume_shared(&mut rig.adapter);
+    rig.sink.produce(SyncUpdate::SyncingFinalized { target_epoch: 4, target_root: [7; 32] });
+    rig.tile.consume_shared(&mut rig.adapter);
+
+    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+    assert_eq!(rig.available_envelopes(), [signed]);
+}
+
 /// Columns that are available before the verdict end no wait: the verdict
 /// verifies the payload at once.
 #[test]
@@ -816,6 +838,32 @@ fn envelope_lapped_awaiting_its_verdict_is_fetched_again() {
         &mut rig.adapter.producers,
     );
 
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    let slot = rig.proposal.slot;
+    assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
+}
+
+/// The same loss end to end: the ring laps the parked envelope, and the EL
+/// verdict that unblocks it asks for the envelope again.
+#[test]
+fn envelope_lapped_in_its_ring_is_fetched_at_its_verdict() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
+    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&signed),
+    );
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+    rig.sync_needs();
+
+    const JUNK_BYTES: usize = 1 << 12;
+    let junk = vec![0u8; JUNK_BYTES];
+    for _ in 0..2 * TEST_RING_BYTES / JUNK_BYTES {
+        let (_, read) = publish_block_bytes(&mut rig.gossip, &junk);
+        drop(rig.tile.reader.acquire(read));
+        rig.tile.reader.free();
+    }
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+
+    assert!(!rig.tile.pending_envelopes.holds(&root));
     assert!(!rig.tile.fork_choice.is_payload_verified(&root));
     let slot = rig.proposal.slot;
     assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
