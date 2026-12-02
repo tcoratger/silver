@@ -98,7 +98,7 @@ impl DataColumnsTile {
             spec,
             kzg_batch: KzgBatch::new(),
             tracker: ColumnTracker::new(custody_group_columns, epoch_duration),
-            pending_columns: PendingColumns::new(),
+            pending_columns: PendingColumns::new(epoch_duration),
             sync_state: SyncStatus::default(),
             el_fetcher: ElBlobFetcher::new(epoch_duration),
             kzg_scratch: KzgScratch::default(),
@@ -263,13 +263,6 @@ impl DataColumnsTile {
         }
     }
 
-    /// A head well behind the wall clock had its columns settled, or was never
-    /// ours to chase.
-    fn chases_columns_at(&self, slot: u64, wall_slot: u64) -> bool {
-        slot > self.sync_state.data_availability_floor() &&
-            wall_slot.saturating_sub(slot) < SLOTS_PER_EPOCH
-    }
-
     #[timed]
     fn data_columns(
         &mut self,
@@ -334,13 +327,20 @@ impl DataColumnsTile {
                 ColumnDisposition::Rejected { block_root, slot, column }
             }
             ColumnOutcome::Buffer { block_root, column_index, slot } => {
+                let uncommitted = self.validator.is_validated(&block_root);
+                if uncommitted {
+                    DataColumnCounters::PendingColumnsUncommitted.inc();
+                }
                 if self.pending_columns.park(block_root, block_root, column_index, column) {
                     silver_log::debug!(?stream_id, "gloas column before block — buffering");
-                    self.tracker.receive(block_root, slot, 1u128 << column_index);
+                    if !uncommitted {
+                        self.tracker.receive(block_root, slot, 1u128 << column_index);
+                    }
                 }
                 ColumnDisposition::Ignored
             }
             ColumnOutcome::AwaitParent { parent_root, block_root, column_index, slot } => {
+                debug_assert!(!self.validator.is_validated(&parent_root));
                 if self.pending_columns.park(parent_root, block_root, column_index, column) {
                     silver_log::info!(?stream_id, "column parent pending — buffering");
                     self.tracker.receive(block_root, slot, 1u128 << column_index);
@@ -681,6 +681,7 @@ impl DataColumnsTile {
             if batch::kzg_entry(&p, &self.validator).is_none() {
                 silver_log::error!(stream_id = ?p.stream_id, "batched sidecar inputs unavailable at flush");
                 self.tracker.forget(p.block_root, p.column_index as u8);
+                producers.produce(SyncNeed::missing_column(p.block_root, p.slot, p.column_index));
                 continue;
             }
             let valid = all_ok ||
@@ -818,7 +819,7 @@ impl DataColumnsTile {
             BeaconStateEvent::CustodyChange { columns, from_slot, .. } => {
                 self.grow_custody(from_slot, columns)
             }
-            BeaconStateEvent::Status { ssz, wall_slot, .. } => {
+            BeaconStateEvent::Status { ssz, .. } => {
                 let root = *StatusView::head_root(&ssz);
                 let slot = StatusView::head_slot(&ssz);
                 self.validator.note_validated(root, slot);
@@ -827,11 +828,7 @@ impl DataColumnsTile {
                 // Per-event (not latest-only): BS emits one Status per accepted
                 // block, and each newly validated root may unblock buffered
                 // children.
-                if self.chases_columns_at(slot, wall_slot) {
-                    self.release_validated(root, slot, producers);
-                } else {
-                    self.release_pending_columns(root, producers);
-                }
+                self.release_pending_columns(root, producers);
                 latest_status_event = Some(ssz);
             }
             BeaconStateEvent::BlockReceived {
@@ -1952,8 +1949,9 @@ mod tests {
         }
     }
 
-    /// A held sidecar is on its way to validation, so its block's by-root
-    /// request asks only for the custody columns not received.
+    /// A held sidecar is on its way to validation only while its block may
+    /// still bring commitments. Once the block validates without them, the
+    /// re-parked sidecar is not received, so the by-root request asks for it.
     #[test]
     fn by_root_request_skips_received_columns() {
         let mut rig = Rig::gloas(CUSTODY_COLUMNS);
@@ -1972,8 +1970,8 @@ mod tests {
             panic!("expected one by-root chase, got {}", out.missing.len());
         };
         assert_eq!(chased, root);
-        assert_eq!(columns, CUSTODY_COLUMNS & !(1u128 << 3), "column 3 is held");
-        assert!(rig.tile.pending_columns.contains(&root), "still waits for commitments");
+        assert_eq!(columns, CUSTODY_COLUMNS, "column 3 waits on commitments nothing delivers");
+        assert!(rig.tile.pending_columns.contains(&root), "parked, but not received");
     }
 
     /// Gloas-layout sidecar with empty lists, for the checks before its block

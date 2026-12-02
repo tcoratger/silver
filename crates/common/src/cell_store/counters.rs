@@ -41,5 +41,8 @@ crate::declare_counters! {
         ElCellsQueued,
         // Sidecars the ring overwrote while they waited for their block.
         PendingColumnsLapped,
+        // Gloas sidecars of a validated block whose commitments are not cached:
+        // nothing will release them, so they stay owed.
+        PendingColumnsUncommitted,
     }
 }

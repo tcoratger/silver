@@ -10,11 +10,10 @@ use crate::{
 };
 
 const MAX_GOSSIP_KEYS: usize = 2 * SLOTS_PER_EPOCH as usize;
-/// Room for a full range batch even with every gossip key taken.
-const MAX_KEYS: usize = 2 * MAX_GOSSIP_KEYS;
-/// A mainnet epoch: range sync delivers a batch's blocks well within it, and
-/// a missing parent is fetched by root sooner still.
-const PENDING_COLUMN_HOLD: Duration = Duration::from_secs(12 * SLOTS_PER_EPOCH);
+/// Sync fetches columns at most this many slots above its tail, one key per
+/// Gloas slot.
+const MAX_FETCHED_KEYS: usize = 128;
+const MAX_KEYS: usize = MAX_GOSSIP_KEYS + MAX_FETCHED_KEYS;
 const EXPIRY_SWEEP: Duration = Duration::from_secs(12);
 
 pub(super) struct ColumnMeta {
@@ -30,12 +29,15 @@ pub(super) struct ColumnMeta {
 /// node asked for. Every sidecar dropped here leaves the received columns.
 pub(super) struct PendingColumns {
     pub(super) waiting: Waiting<BlockRoot, ColumnMeta>,
+    /// An epoch: range sync delivers a batch's blocks well within it, and a
+    /// missing parent is fetched by root sooner still.
+    hold: Duration,
     swept_at: Nanos,
 }
 
 impl PendingColumns {
-    pub(super) fn new() -> Self {
-        Self { waiting: Waiting::new(MAX_KEYS), swept_at: Nanos::now() }
+    pub(super) fn new(hold: Duration) -> Self {
+        Self { waiting: Waiting::new(MAX_KEYS), hold, swept_at: Nanos::now() }
     }
 
     pub(super) fn park(
@@ -84,7 +86,7 @@ impl PendingColumns {
             return;
         }
         self.swept_at = now;
-        let hold = PENDING_COLUMN_HOLD.as_nanos() as u64;
+        let hold = self.hold.as_nanos() as u64;
         self.drop_where(|_, held| now.saturating_sub(held.read.acquired).0 >= hold, tracker);
     }
 
