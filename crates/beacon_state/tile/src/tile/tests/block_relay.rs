@@ -559,7 +559,7 @@ fn payload_parked_block_is_relayed_on_retry_only_if_parse_did_not_relay_it() {
             ..gossip_msg(&mut rig.gossip, &block_ssz, GossipTopic::BeaconBlock)
         };
         let parked = BlockSourceMsg::Gossip(m, pin.clone());
-        assert_eq!(parked.relayed_once_parsed(), relayed, "{validation:?}");
+        assert_eq!(parked.into_parts().0.relayed_once_parsed(), relayed, "{validation:?}");
     }
 }
 
