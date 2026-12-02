@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    collections::hash_map::Entry,
+    time::{Duration, Instant},
+};
 
 use flux::spine::SpineProducers;
 use silver_common::{
@@ -20,8 +23,8 @@ impl CustodyMask {
         validated & self.0 == self.0
     }
 
-    fn missed_from_custody(self, validated: u128) -> u128 {
-        self.0 & !validated
+    fn missed_from_custody(self, have: u128) -> u128 {
+        self.0 & !have
     }
 
     /// Any half of the column set recovers the other half, so a node holding
@@ -39,7 +42,7 @@ impl CustodyMask {
 struct BlockColumns {
     /// Columns of this block that passed KZG validation here.
     validated: u128,
-    /// Validated, or held here until a block validates.
+    /// Validated, held until a block validates, or in the KZG batch.
     received: u128,
     /// Proposer signature already BLS-verified for this block root. The root
     /// does not pin the signature or signing fork, so both must match.
@@ -73,6 +76,14 @@ impl ColumnTracker {
         block.received |= columns;
         if !self.grown.iter().any(|(grown, _)| *grown == root) {
             self.grown.push((root, slot));
+        }
+    }
+
+    /// A validated column stays received.
+    pub(crate) fn forget(&mut self, root: BlockRoot, column_index: u8) {
+        if let Entry::Occupied(mut block) = self.blocks.entry(root) {
+            let block = block.get_mut();
+            block.received &= !(1u128 << column_index) | block.validated;
         }
     }
 
@@ -153,6 +164,13 @@ impl ColumnTracker {
     /// for.
     pub(crate) fn to_request(&self, root: &BlockRoot, slot: u64) -> u128 {
         self.custody_at(slot).missed_from_custody(self.validated(root))
+    }
+
+    /// Custody columns neither validated nor on their way to it: what a by-root
+    /// request should ask for.
+    pub(crate) fn not_received(&self, root: &BlockRoot, slot: u64) -> u128 {
+        let received = self.blocks.get(root).map_or(0, |b| b.received);
+        self.custody_at(slot).missed_from_custody(received)
     }
 
     pub(crate) fn custody_complete(&self, root: &BlockRoot, slot: u64) -> bool {
