@@ -274,12 +274,14 @@ impl PublisherStack {
                 TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
                 TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),
                 TCache::producer(TCacheId::BeaconStateHandoff, 32).cache_ref(),
+                TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
             ]),
         );
 
         let context = Context {
             gossip_producer: gossip_in_producer,
             rpc_producer: rpc_in_producer,
+            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, TCACHE_SIZE),
             // Build a fully-populated `ProtoIdentify` via the `Identify`
             // -> protobuf conversion: a default-constructed protobuf has
             // every field as `None`, including `protocolVersion`, which
@@ -424,12 +426,14 @@ impl EchoStack {
                 TCache::producer(TCacheId::BoundaryProcessing, 32).cache_ref(),
                 TCache::producer(TCacheId::ProposedColumns, 32).cache_ref(),
                 TCache::producer(TCacheId::BeaconStateHandoff, 32).cache_ref(),
+                TCache::producer(TCacheId::RpcColumns, 32).cache_ref(),
             ]),
         );
 
         let context = Context {
             gossip_producer: gossip_in_producer,
             rpc_producer: rpc_in_producer,
+            rpc_columns_producer: TCache::producer(TCacheId::RpcColumns, TCACHE_SIZE),
             // Build a fully-populated `ProtoIdentify` via the `Identify`
             // -> protobuf conversion: a default-constructed protobuf has
             // every field as `None`, including `protocolVersion`, which
