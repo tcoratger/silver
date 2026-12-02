@@ -39,5 +39,7 @@ crate::declare_counters! {
         PartialHeadersAccepted,
         PartialHeadersRejected,
         ElCellsQueued,
+        // Sidecars the ring overwrote while they waited for their block.
+        PendingColumnsLapped,
     }
 }

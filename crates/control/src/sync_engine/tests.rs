@@ -2014,3 +2014,76 @@ fn grown_custody_widens_live_column_requests() {
     e.grow_custody(CUSTODY | 0b100);
     assert_eq!(column_mask(&actions(&mut e, now, true)), Some(CUSTODY | 0b100));
 }
+
+fn columns_waiting(e: &mut SyncEngine, slot: u64, columns: u128) {
+    e.on_sync_need(SyncNeed::columns_waiting([slot as u8; 32], slot, columns), Instant::now());
+}
+
+/// Columns held for a block not yet validated cover their slot once they
+/// make up the custody set. Losing one later asks for it by root, and the
+/// slot stays covered so its range is not fetched again.
+#[test]
+fn waiting_columns_cover_a_slot_and_missing_keeps_it() {
+    let now = Instant::now();
+    let mut e =
+        SyncEngine::new(SyncingConfig::default(), false, 0b11, Arc::new(SpecConfig::mainnet()));
+    peer_status(&mut e, PEER, HEAD_ROOT, 200);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+
+    block_at(&mut e, 1, Some(0));
+    columns_waiting(&mut e, 1, 0b01);
+    drive_all(&mut e, now);
+    assert_eq!(tail(&e), 0, "half the custody set is not coverage");
+
+    columns_waiting(&mut e, 1, 0b10);
+    drive_all(&mut e, now);
+    assert_eq!(tail(&e), 1, "the masks add up to the custody set");
+
+    let (needs_before, _) = e.ctx.root_requests.outstanding();
+    e.on_sync_need(SyncNeed::missing_columns([1; 32], 1, 0b10), now);
+    assert_eq!(e.window.coverage(1).columns_received, 0b11, "a loss keeps the slot covered");
+    assert_eq!(e.ctx.root_requests.outstanding().0, needs_before + 1, "chased by root");
+    drive_all(&mut e, now);
+    assert_eq!(tail(&e), 1);
+}
+
+/// A range asks only for the custody columns its slots have not received.
+#[test]
+fn column_range_skips_received_columns() {
+    let now = Instant::now();
+    let mut e =
+        SyncEngine::new(SyncingConfig::default(), false, 0b111, Arc::new(SpecConfig::mainnet()));
+    peer_status(&mut e, PEER, HEAD_ROOT, 200);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+
+    columns_waiting(&mut e, 1, 0b001);
+    columns_waiting(&mut e, 2, 0b011);
+    for slot in 3..=BATCH {
+        columns_waiting(&mut e, slot, 0b111);
+    }
+    let issued = drive_all(&mut e, now);
+    let (_, start, count, columns) = issued.columns.expect("a column range");
+    assert_eq!((start, count), (1, 2), "trimmed to the slots still short");
+    assert_eq!(columns, 0b110, "column 0 is held for both");
+}
+
+/// A supernode's columns for one slot are sixteen times a small node's, so
+/// fewer of its slots fit in the ring and its column ranges stay short.
+#[test]
+fn column_ranges_stop_at_the_column_ceiling() {
+    let now = Instant::now();
+    let spec = SpecConfig::mainnet();
+    let ceiling =
+        super::sync_window::column_ceiling(u128::MAX, spec.max_scheduled_blobs_per_block());
+    assert!(ceiling < BATCH);
+    let mut e = SyncEngine::new(SyncingConfig::default(), false, u128::MAX, Arc::new(spec));
+    peer_status(&mut e, PEER, HEAD_ROOT, 200);
+    local_status(&mut e, 0, 200);
+    advance(&mut e);
+
+    let issued = drive_all(&mut e, now);
+    assert_eq!(issued.block.map(|(_, _, count)| count), Some(BATCH));
+    assert_eq!(issued.columns.map(|(_, start, count, _)| (start, count)), Some((1, ceiling)));
+}

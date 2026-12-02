@@ -321,15 +321,17 @@ impl DataColumnsTile {
             ColumnOutcome::Reject { block_root, slot, column } => {
                 ColumnDisposition::Rejected { block_root, slot, column }
             }
-            ColumnOutcome::Buffer { block_root, column_index } => {
+            ColumnOutcome::Buffer { block_root, column_index, slot } => {
                 if self.gloas_pending_columns.hold_for_block(block_root, column_index, column) {
                     silver_log::debug!(?stream_id, "gloas column before block — buffering");
+                    self.tracker.receive(block_root, slot, 1u128 << column_index);
                 }
                 ColumnDisposition::Ignored
             }
-            ColumnOutcome::AwaitParent { parent_root, block_root, column_index } => {
+            ColumnOutcome::AwaitParent { parent_root, block_root, column_index, slot } => {
                 if self.parent_pending_columns.hold(parent_root, block_root, column_index, column) {
                     silver_log::info!(?stream_id, "column parent pending — buffering");
+                    self.tracker.receive(block_root, slot, 1u128 << column_index);
                 }
                 ColumnDisposition::Ignored
             }
@@ -472,6 +474,9 @@ impl DataColumnsTile {
             return;
         };
         for column in pending {
+            if column.sidecar.buffer().is_err() {
+                DataColumnCounters::PendingColumnsLapped.inc();
+            }
             self.data_columns(column, None, producers);
         }
     }
@@ -1039,6 +1044,7 @@ impl Tile<SilverSpine> for DataColumnsTile {
         if let Some(cells) = &mut self.cells {
             cells.flush_updates(&mut self.tracker, &mut adapter.producers);
         }
+        self.tracker.report_waiting(&mut adapter.producers);
         self.el_fetcher.rotate(now);
     }
 }
@@ -1054,8 +1060,8 @@ mod tests {
         TCacheId, TCacheProducer, TCacheRead, TCacheReader, TProducer, block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
-            BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView,
-            NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+            BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN,
+            DataColumnSidecarFuluView, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
         },
         test_util::ShmemDir,
     };
@@ -1264,7 +1270,11 @@ mod tests {
             self.inj.consume(|need: SyncNeed, _| match need {
                 SyncNeed::Missing { .. } => out.missing.push(need),
                 SyncNeed::Arrived { kind: DataKind::Columns, .. } => out.custody_complete += 1,
+                SyncNeed::Waiting { root, slot, kind: DataKind::Columns, columns } => {
+                    out.waiting.push((root, slot, columns))
+                }
                 SyncNeed::Arrived { .. } |
+                SyncNeed::Waiting { .. } |
                 SyncNeed::Persisted { .. } |
                 SyncNeed::BackfillPrefill(_) => {}
             });
@@ -1316,6 +1326,7 @@ mod tests {
         domains: Vec<silver_common::GossipDomain>,
         engine: usize,
         missing: Vec<SyncNeed>,
+        waiting: Vec<(BlockRoot, u64, u128)>,
         misbehaviours: usize,
     }
 
@@ -1919,5 +1930,62 @@ mod tests {
             );
             assert_eq!(out.available, 0, "{protocol:?}: availability is never re-announced");
         }
+    }
+
+    /// Gloas-layout sidecar with empty lists, for the checks before its block
+    /// is known.
+    fn synth_gloas_sidecar(index: u64, slot: u64, block_root: BlockRoot) -> Vec<u8> {
+        let mut buf = vec![0u8; DATA_COLUMN_SIDECAR_GLOAS_MIN];
+        buf[0..8].copy_from_slice(&index.to_le_bytes());
+        for off in [8usize, 12] {
+            buf[off..off + 4]
+                .copy_from_slice(&(DATA_COLUMN_SIDECAR_GLOAS_MIN as u32).to_le_bytes());
+        }
+        buf[16..24].copy_from_slice(&slot.to_le_bytes());
+        buf[24..56].copy_from_slice(&block_root);
+        buf
+    }
+
+    /// Junk the validator drops at once, so the reader's tail follows the
+    /// producer past anything not pinned.
+    fn lap_rpc_ring(rig: &mut Rig) {
+        const JUNK_BYTES: usize = 1 << 12;
+        let junk = vec![0u8; JUNK_BYTES];
+        for _ in 0..(2 << 20) / JUNK_BYTES {
+            rig.rpc_p.loop_start();
+            rig.rpc_sidecar(&junk);
+            rig.turn();
+        }
+    }
+
+    /// Sync hears of a sidecar waiting for its block as soon as it is held.
+    /// Once the ring overwrites it, the loss is counted and its block's
+    /// validation chases the column by root.
+    #[test]
+    fn lapped_pending_sidecar_is_counted_and_chased() {
+        let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+        let root = [5u8; 32];
+        rig.rpc_sidecar(&synth_gloas_sidecar(3, 42, root));
+        rig.rpc_sidecar(&synth_gloas_sidecar(3, 42, root));
+        rig.turn();
+        let out = rig.drain();
+        assert_eq!(out.waiting, [(root, 42, 1u128 << 3)], "reported once per root and pass");
+        assert!(out.missing.is_empty());
+
+        let lapped = DataColumnCounters::PendingColumnsLapped.get();
+        lap_rpc_ring(&mut rig);
+        rig.tile.handle_beacon_state_event(
+            block_received(BlockStage::AwaitData, root, 42),
+            &mut rig.conn.producers,
+        );
+        rig.turn();
+        let out = rig.drain();
+
+        assert!(DataColumnCounters::PendingColumnsLapped.get() > lapped, "the loss is counted");
+        let [SyncNeed::Missing { root: chased, slot: 42, columns, .. }] = out.missing[..] else {
+            panic!("expected one by-root chase, got {}", out.missing.len());
+        };
+        assert_eq!(chased, root);
+        assert_eq!(columns & (1u128 << 3), 1u128 << 3, "the lapped column is chased");
     }
 }
