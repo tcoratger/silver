@@ -686,6 +686,19 @@ fn synced_envelope_parks_past_the_block_wait_and_applies_at_import() {
     assert!(!u.rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
 }
 
+/// Sync stops owing a stored envelope, once: the second copy is not stored.
+#[test]
+fn synced_envelope_reports_it_waits_for_its_block() {
+    let mut u = UnseenBlockRig::new();
+    let (signed, root, slot) = (u.signed.clone(), u.root, u.rig.proposal.slot);
+    u.rig.sync_needs();
+
+    u.rig.rpc_envelope(&signed);
+    assert_eq!(u.rig.sync_needs(), [SyncNeed::envelope_waiting(root, slot)]);
+    u.rig.rpc_envelope(&signed);
+    assert!(u.rig.sync_needs().is_empty());
+}
+
 #[test]
 fn synced_forgery_is_refetched_at_import() {
     let mut u = UnseenBlockRig::new();

@@ -1456,7 +1456,9 @@ impl BeaconStateTile {
             EnvelopeCheck::Ready { block_root, state_id } => (block_root, state_id),
             EnvelopeCheck::AwaitBlock(block_root) => {
                 return match source {
-                    BlockSource::Rpc => self.park_synced_envelope(block_root, acquired, ssz),
+                    BlockSource::Rpc => {
+                        self.park_synced_envelope(block_root, acquired, ssz, producers)
+                    }
                     BlockSource::Gossip | BlockSource::LocalGossip => {
                         self.park_signed_envelope(block_root, acquired, ssz)
                     }
@@ -1583,7 +1585,13 @@ impl BeaconStateTile {
 
     /// Every check runs when its block imports, and a copy that fails it is
     /// refetched by root. The first copy parked stays.
-    fn park_synced_envelope(&mut self, block_root: B256, acquired: TRead, ssz: &[u8]) -> Feedback {
+    fn park_synced_envelope(
+        &mut self,
+        block_root: B256,
+        acquired: TRead,
+        ssz: &[u8],
+        producers: &mut Producers,
+    ) -> Feedback {
         if !SignedPayload::check_canonical(ssz) {
             return Feedback::reject("envelope malformed");
         }
@@ -1591,7 +1599,9 @@ impl BeaconStateTile {
             let envelope = SignedPayload::message(ssz);
             let slot = ExecutionPayloadView::slot_number(Envelope::payload(envelope));
             let parked = ParkedEnvelope { read: acquired, kind: ParkedKind::Synced { slot } };
-            self.pending_envelopes.park(block_root, parked);
+            if self.pending_envelopes.park(block_root, parked) {
+                producers.produce(SyncNeed::envelope_waiting(block_root, slot));
+            }
         }
         Feedback::Ignore
     }
