@@ -1,11 +1,10 @@
 use std::time::Duration;
 
 use silver_beacon_state_data::SLOTS_PER_EPOCH;
-use silver_common::{Nanos, Pending, SszCache, Waiting, ssz_view::NUMBER_OF_COLUMNS};
+use silver_common::{Nanos, Pending, SszCache, Unblocked, Waiting, ssz_view::NUMBER_OF_COLUMNS};
 
 use crate::{
     BlockRoot,
-    availability::ColumnTracker,
     validate::{ColumnSource, PendingColumn},
 };
 
@@ -25,10 +24,11 @@ pub(super) struct ColumnMeta {
 /// Sidecars that cannot be checked until a block validates, keyed by that
 /// block's root: its own on Gloas, its parent's on Fulu. Nothing ties a held
 /// sidecar to its block yet, so a key keeps the first copy of each column.
-/// Gossip opens at most half the keys, so it never crowds out sidecars this
-/// node asked for. Every sidecar dropped here leaves the received columns.
+/// Gossip opens at most its own quota of keys, so it never crowds out
+/// sidecars this node asked for. Every sidecar dropped here is reported to the
+/// caller.
 pub(super) struct PendingColumns {
-    pub(super) waiting: Waiting<BlockRoot, ColumnMeta>,
+    waiting: Waiting<BlockRoot, ColumnMeta>,
     /// An epoch: range sync delivers a batch's blocks well within it, and a
     /// missing parent is fetched by root sooner still.
     hold: Duration,
@@ -50,8 +50,15 @@ impl PendingColumns {
         debug_assert!(column_index < NUMBER_OF_COLUMNS as u64);
         let column_index = column_index as u8;
         let siblings = self.waiting.waiting_on(&blocker);
-        if siblings.is_empty() && !self.opens_key(column.source.gossip_subnet.is_some()) {
-            return false;
+        if siblings.is_empty() && column.source.gossip_subnet.is_some() {
+            // A key is gossip's when gossip parked its first sidecar.
+            let opened_by_gossip = |held: &[Pending<ColumnMeta>]| {
+                held.first().is_some_and(|first| first.meta.source.gossip_subnet.is_some())
+            };
+            let gossip_keys = self.waiting.iter().filter(|(_, held)| opened_by_gossip(held));
+            if gossip_keys.count() >= MAX_GOSSIP_KEYS {
+                return false;
+            }
         }
         let duplicate = siblings.iter().any(|held| {
             held.meta.block_root == block_root && held.meta.column_index == column_index
@@ -64,50 +71,48 @@ impl PendingColumns {
         self.waiting.park(blocker, Pending { read: sidecar, meta })
     }
 
-    /// A key is gossip's when gossip parked its first sidecar.
-    fn opens_key(&self, gossip: bool) -> bool {
-        let keys = self.waiting.iter().count();
-        let gossip_keys = || {
-            let opened_by_gossip = |held: &[Pending<ColumnMeta>]| {
-                held.first().is_some_and(|first| first.meta.source.gossip_subnet.is_some())
-            };
-            self.waiting.iter().filter(|(_, held)| opened_by_gossip(held)).count()
-        };
-        keys < MAX_KEYS && (!gossip || gossip_keys() < MAX_GOSSIP_KEYS)
+    pub(super) fn unblock(
+        &mut self,
+        blocker: &BlockRoot,
+    ) -> impl Iterator<Item = Unblocked<ColumnMeta>> + use<> {
+        if !self.waiting.waiting_on(blocker).is_empty() {
+            silver_log::info!(root = hex::encode(blocker), "draining data columns for root");
+        }
+        self.waiting.unblock(blocker)
     }
 
-    pub(super) fn reject(&mut self, blocker: &BlockRoot, tracker: &mut ColumnTracker) {
-        self.drop_where(|on, _| on == blocker, tracker);
+    pub(super) fn reject(&mut self, blocker: &BlockRoot, dropped: impl FnMut(&ColumnMeta)) {
+        self.drop_where(|on, _| on == blocker, dropped);
     }
 
     /// The age is the time since this reader took the sidecar.
-    pub(super) fn expire(&mut self, now: Nanos, tracker: &mut ColumnTracker) {
+    pub(super) fn expire(&mut self, now: Nanos, dropped: impl FnMut(&ColumnMeta)) {
         if now.saturating_sub(self.swept_at).0 < EXPIRY_SWEEP.as_nanos() as u64 {
             return;
         }
         self.swept_at = now;
         let hold = self.hold.as_nanos() as u64;
-        self.drop_where(|_, held| now.saturating_sub(held.read.acquired).0 >= hold, tracker);
+        self.drop_where(|_, held| now.saturating_sub(held.read.acquired).0 >= hold, dropped);
     }
 
-    pub(super) fn retain_from(&mut self, seq: u64, tracker: &mut ColumnTracker) {
+    pub(super) fn retain_from(&mut self, seq: u64, dropped: impl FnMut(&ColumnMeta)) {
         self.drop_where(
             |_, held| held.meta.source.ssz_cache == SszCache::DataColumns && held.read.seq() < seq,
-            tracker,
+            dropped,
         );
     }
 
     fn drop_where(
         &mut self,
         mut drop: impl FnMut(&BlockRoot, &Pending<ColumnMeta>) -> bool,
-        tracker: &mut ColumnTracker,
+        mut dropped: impl FnMut(&ColumnMeta),
     ) {
         self.waiting.retain(|blocker, held| {
-            let dropped = drop(blocker, held);
-            if dropped {
-                tracker.forget(held.meta.block_root, held.meta.column_index);
+            let drop = drop(blocker, held);
+            if drop {
+                dropped(&held.meta);
             }
-            !dropped
+            !drop
         });
     }
 

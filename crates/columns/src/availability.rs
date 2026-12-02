@@ -44,9 +44,22 @@ struct BlockColumns {
     validated: u128,
     /// Validated, held until a block validates, or in the KZG batch.
     received: u128,
+    /// `received` grew since the last `report_waiting`.
+    grown: bool,
     /// Proposer signature already BLS-verified for this block root. The root
     /// does not pin the signature or signing fork, so both must match.
     signature: Option<([u8; 96], [u8; 4])>,
+}
+
+impl BlockColumns {
+    /// True when this is the first growth since the last report.
+    fn receive(&mut self, columns: u128) -> bool {
+        if self.received | columns == self.received {
+            return false;
+        }
+        self.received |= columns;
+        !std::mem::replace(&mut self.grown, true)
+    }
 }
 
 /// Which columns this node has for each block it still tracks, plus the custody
@@ -69,12 +82,7 @@ impl ColumnTracker {
     }
 
     pub(crate) fn receive(&mut self, root: BlockRoot, slot: u64, columns: u128) {
-        let block = self.blocks.entry(root).or_default();
-        if block.received | columns == block.received {
-            return;
-        }
-        block.received |= columns;
-        if !self.grown.iter().any(|(grown, _)| *grown == root) {
+        if self.blocks.entry(root).or_default().receive(columns) {
             self.grown.push((root, slot));
         }
     }
@@ -91,7 +99,9 @@ impl ColumnTracker {
     /// instead.
     pub(crate) fn report_waiting(&mut self, producers: &mut SilverSpineProducers) {
         for (root, slot) in self.grown.drain(..) {
-            let Some(block) = self.blocks.get(&root) else { continue };
+            let Entry::Occupied(mut block) = self.blocks.entry(root) else { continue };
+            let block = block.get_mut();
+            block.grown = false;
             if !CustodyMask(self.custody.at(slot)).is_covered_by(block.validated) {
                 producers.produce(SyncNeed::columns_waiting(root, slot, block.received));
             }
@@ -109,9 +119,11 @@ impl ColumnTracker {
     /// Returns `(data_available, custody_complete)` edges — each true only on
     /// the call that crosses its threshold, so both fire once per block.
     pub(crate) fn record(&mut self, root: BlockRoot, slot: u64, columns: u128) -> (bool, bool) {
-        self.receive(root, slot, columns);
         let custody = self.custody_at(slot);
         let block = self.blocks.entry(root).or_default();
+        if block.receive(columns) {
+            self.grown.push((root, slot));
+        }
         let before = block.validated;
         block.validated |= columns;
         (
@@ -160,8 +172,7 @@ impl ColumnTracker {
         self.custody_at(slot).becomes_available(self.validated(root), columns)
     }
 
-    /// Custody columns not yet validated for `root` — what a chase should ask
-    /// for.
+    /// Custody columns not yet validated for `root`.
     pub(crate) fn to_request(&self, root: &BlockRoot, slot: u64) -> u128 {
         self.custody_at(slot).missed_from_custody(self.validated(root))
     }

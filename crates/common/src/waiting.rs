@@ -50,9 +50,12 @@ impl<Blocker: Copy + Eq + Hash, Meta> Waiting<Blocker, Meta> {
         blocker: &Blocker,
     ) -> impl Iterator<Item = Unblocked<Meta>> + use<Blocker, Meta> {
         let bucket = self.blocked_on.remove(blocker).unwrap_or_default();
-        bucket.into_iter().map(|pending| match pending.read.buffer() {
-            Ok(_) => Unblocked::Ready(pending),
-            Err(_) => Unblocked::Lost(pending.meta),
+        bucket.into_iter().map(|pending| {
+            if pending.read.is_live() {
+                Unblocked::Ready(pending)
+            } else {
+                Unblocked::Lost(pending.meta)
+            }
         })
     }
 

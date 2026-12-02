@@ -45,13 +45,19 @@ use pending_columns::PendingColumns;
 use proposal::ProposedBlocks;
 
 /// Only `Batched` sidecars can end up forwarded / republished on gossip
-/// (their relay fires at flush if KZG passes): `Ignored` covers spec-IGNORE
-/// cases (dup, post-wall, parent pending, buffered) whose sidecars must not
-/// be relayed and whose senders are not culpable.
+/// (their relay fires at flush if KZG passes): `Parked` and `Ignored` cover
+/// spec-IGNORE cases (dup, post-wall, parent pending, buffered) whose sidecars
+/// must not be relayed and whose senders are not culpable.
 enum ColumnDisposition {
     Batched,
+    /// Waits for a block, and counts as received meanwhile.
+    Parked,
     Ignored,
-    Rejected { block_root: BlockRoot, slot: u64, column: Option<u64> },
+    Rejected {
+        block_root: BlockRoot,
+        slot: u64,
+        column: Option<u64>,
+    },
 }
 
 pub struct DataColumnsTile {
@@ -233,8 +239,9 @@ impl DataColumnsTile {
         Some((block_root, is_gloas))
     }
 
-    /// Children's sidecars validate against a staged block, and its custody
-    /// columns are chased even when the block never passed through this tile.
+    /// Children's sidecars validate against a staged block. Its custody
+    /// columns not received, lost ones included, are chased even when the
+    /// block never passed through this tile.
     fn note_staged_block(
         &mut self,
         block_root: BlockRoot,
@@ -244,18 +251,6 @@ impl DataColumnsTile {
         self.validator.note_validated(block_root, slot);
         self.gloas_context(block_root, slot, producers);
         self.fulu_block_context(block_root, producers);
-        self.release_validated(block_root, slot, producers);
-    }
-
-    /// Sidecars waiting on `block_root` are checked now, and every custody
-    /// column not received, the lost ones included, is fetched by root.
-    fn release_validated(
-        &mut self,
-        block_root: BlockRoot,
-        slot: u64,
-        producers: &mut SilverSpineProducers,
-    ) {
-        debug_assert!(self.validator.is_validated(&block_root));
         self.release_pending_columns(block_root, producers);
         let to_request = self.tracker.not_received(&block_root, slot);
         if to_request != 0 {
@@ -331,21 +326,24 @@ impl DataColumnsTile {
                 if uncommitted {
                     DataColumnCounters::PendingColumnsUncommitted.inc();
                 }
-                if self.pending_columns.park(block_root, block_root, column_index, column) {
-                    silver_log::debug!(?stream_id, "gloas column before block — buffering");
-                    if !uncommitted {
-                        self.tracker.receive(block_root, slot, 1u128 << column_index);
-                    }
+                if !self.pending_columns.park(block_root, block_root, column_index, column) {
+                    return ColumnDisposition::Ignored;
                 }
-                ColumnDisposition::Ignored
+                silver_log::debug!(?stream_id, "gloas column before block — buffering");
+                if uncommitted {
+                    return ColumnDisposition::Ignored;
+                }
+                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                ColumnDisposition::Parked
             }
             ColumnOutcome::AwaitParent { parent_root, block_root, column_index, slot } => {
                 debug_assert!(!self.validator.is_validated(&parent_root));
-                if self.pending_columns.park(parent_root, block_root, column_index, column) {
-                    silver_log::info!(?stream_id, "column parent pending — buffering");
-                    self.tracker.receive(block_root, slot, 1u128 << column_index);
+                if !self.pending_columns.park(parent_root, block_root, column_index, column) {
+                    return ColumnDisposition::Ignored;
                 }
-                ColumnDisposition::Ignored
+                silver_log::info!(?stream_id, "column parent pending — buffering");
+                self.tracker.receive(block_root, slot, 1u128 << column_index);
+                ColumnDisposition::Parked
             }
             ColumnOutcome::Record { block_root, column_index, slot, relay_eligible } => {
                 if relay_eligible && !is_gloas {
@@ -464,15 +462,17 @@ impl DataColumnsTile {
         blocker: BlockRoot,
         producers: &mut SilverSpineProducers,
     ) {
-        if !self.pending_columns.waiting.waiting_on(&blocker).is_empty() {
-            silver_log::info!(root = hex::encode(blocker), "draining data columns for root");
-        }
-        for unblocked in self.pending_columns.waiting.unblock(&blocker) {
+        for unblocked in self.pending_columns.unblock(&blocker) {
             match unblocked {
                 Unblocked::Ready(Pending { read, meta }) => {
-                    self.tracker.forget(meta.block_root, meta.column_index);
                     let column = PendingColumn { sidecar: read, source: meta.source };
-                    self.data_columns(column, None, producers);
+                    let disposition = self.data_columns(column, None, producers);
+                    if !matches!(
+                        disposition,
+                        ColumnDisposition::Batched | ColumnDisposition::Parked
+                    ) {
+                        self.tracker.forget(meta.block_root, meta.column_index);
+                    }
                 }
                 Unblocked::Lost(meta) => {
                     DataColumnCounters::PendingColumnsLapped.inc();
@@ -789,7 +789,7 @@ impl DataColumnsTile {
         };
         match self.data_columns(column, None, producers) {
             ColumnDisposition::Rejected { .. } => EfVerdict::Reject,
-            ColumnDisposition::Ignored => EfVerdict::Ignore,
+            ColumnDisposition::Parked | ColumnDisposition::Ignored => EfVerdict::Ignore,
             ColumnDisposition::Batched => {
                 let queued = self.kzg_batch.pending.last().expect("batched sidecar is pending");
                 let (block_root, column_index) = (queued.block_root, queued.column_index);
@@ -851,7 +851,9 @@ impl DataColumnsTile {
                 self.proposed.drop_held(&block_root);
                 self.el_fetcher.reject(&block_root);
                 self.validator.note_rejected(&block_root);
-                self.pending_columns.reject(&block_root, &mut self.tracker);
+                self.pending_columns.reject(&block_root, |meta| {
+                    self.tracker.forget(meta.block_root, meta.column_index)
+                });
                 if let Some(cells) = &mut self.cells {
                     cells.reject(block_root, producers);
                 }
@@ -918,7 +920,9 @@ impl Tile<SilverSpine> for DataColumnsTile {
             cells.advance(Instant::now(), self.sync_state.data_availability_floor());
             adapter.consume(|event: RetentionEvent, _| {
                 cells.advance_retention(event);
-                self.pending_columns.retain_from(event.retain_from, &mut self.tracker);
+                self.pending_columns.retain_from(event.retain_from, |meta| {
+                    self.tracker.forget(meta.block_root, meta.column_index)
+                });
             });
             cells.free();
         }
@@ -968,11 +972,14 @@ impl Tile<SilverSpine> for DataColumnsTile {
                     // TODO validate that originating peer has data column index in custody groups
                     silver_log::debug!("data column sidecar over rpc");
                     let sidecar = self.reader.acquire(ssz);
-                    self.handle_data_column_sidecar(
-                        PendingColumn { sidecar, source: ColumnSource { stream_id: rsp.stream_id, ssz_cache: SszCache::Rpc, domain: None, gossip_subnet: None, recv_ts: IngestionTime::now() } },
-                        None,
-                        producers,
-                    );
+                    let source = ColumnSource {
+                        stream_id: rsp.stream_id,
+                        ssz_cache: SszCache::Rpc,
+                        domain: None,
+                        gossip_subnet: None,
+                        recv_ts: IngestionTime::now(),
+                    };
+                    self.handle_data_column_sidecar(PendingColumn { sidecar, source }, None, producers);
                 }
                 silver_common::RpcResponse::Error { error, msg, len } if id.is(DataKind::Columns, Origin::Live) => {
                     let err_msg = String::from_utf8_lossy(&msg[..len]).to_string();
@@ -1036,7 +1043,8 @@ impl Tile<SilverSpine> for DataColumnsTile {
 
         self.validator.rotate(now);
         self.tracker.maybe_rotate(now);
-        self.pending_columns.expire(Nanos::now(), &mut self.tracker);
+        self.pending_columns
+            .expire(Nanos::now(), |meta| self.tracker.forget(meta.block_root, meta.column_index));
         if let Some(cells) = &mut self.cells {
             cells.flush_updates(&mut self.tracker, &mut adapter.producers);
         }
