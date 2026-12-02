@@ -1509,6 +1509,9 @@ impl BeaconStateTile {
         debug_assert!(self.met(BlockBlocker::ParentPayloadVerified(block_root)));
         self.drain_awaiting_payload(block_root, producers);
         self.recompute_head(|event| producers.produce(event));
+        if announce {
+            self.promote_unknown_root_votes(producers);
+        }
     }
 
     fn emit_envelope_available(

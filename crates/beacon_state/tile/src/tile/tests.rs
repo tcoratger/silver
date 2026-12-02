@@ -32,9 +32,12 @@ use silver_common::{
 use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
 use silver_config::EngineConfig;
 use silver_slashing::{Admission, Selection};
-use silver_ssz::ssz_view::{
-    EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS, SYNC_SUBCOMMITTEE_BITS_SIZE,
-    SyncCommitteeContributionView, bitvector_word,
+use silver_ssz::{
+    ssz_hash_gloas::EMPTY_EXECUTION_REQUESTS,
+    ssz_view::{
+        EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS, SYNC_SUBCOMMITTEE_BITS_SIZE,
+        SyncCommitteeContributionView, bitvector_word,
+    },
 };
 
 #[cfg(feature = "ef_tests")]
@@ -2322,7 +2325,8 @@ fn rpc_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TC
     read
 }
 
-/// `rpc_envelope` with a payload's fixed part, which names its slot.
+/// `rpc_envelope` with a canonical empty payload, which names its slot, and
+/// empty execution requests.
 fn replayable_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TCacheRead {
     let payload = EXECUTION_PAYLOAD_FIXED_GLOAS;
     let mut bytes = vec![0u8; SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN + payload];
@@ -2331,6 +2335,10 @@ fn replayable_envelope(producer: &mut TProducer, block_root: B256) -> silver_com
     bytes[100..104].copy_from_slice(&envelope_fixed.to_le_bytes());
     bytes[104..108].copy_from_slice(&(envelope_fixed + payload as u32).to_le_bytes());
     bytes[116..148].copy_from_slice(&block_root);
+    for offset in [436, 504, 508, 528] {
+        put_u32(&mut bytes, SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN + offset, payload);
+    }
+    bytes.extend_from_slice(&EMPTY_EXECUTION_REQUESTS);
     let read =
         producer.write_with(bytes.len(), |buf| buf.copy_from_slice(&bytes)).expect("reserve");
     producer.loop_start();

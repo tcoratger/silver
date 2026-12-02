@@ -9,9 +9,8 @@ use silver_common::{
     Pending, SyncNeed, SyncUpdate, TCacheRead, TRead, hex32,
     ssz_hash::{BlockFork, HashedBody},
     ssz_view::{
-        self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, EXECUTION_PAYLOAD_FIXED_GLOAS,
-        ExecutionPayloadEnvelopeView, ExecutionPayloadView, SignedBeaconBlockView,
-        SignedExecutionPayloadEnvelopeView,
+        self, BeaconBlockBodyFuluView, BeaconBlockBodyGloasView, ExecutionPayloadEnvelopeView,
+        ExecutionPayloadView, SignedBeaconBlockView, SignedExecutionPayloadEnvelopeView,
     },
 };
 
@@ -398,13 +397,13 @@ impl BeaconStateTile {
                     block = hex32(&block_root),
                     "replayed envelope parked until its block imports"
                 );
-                let envelope = SignedExecutionPayloadEnvelopeView::message(data);
-                let payload = ExecutionPayloadEnvelopeView::payload(envelope);
-                if payload.len() < EXECUTION_PAYLOAD_FIXED_GLOAS {
+                if !SignedExecutionPayloadEnvelopeView::check_canonical(data) {
                     silver_log::warn!("replayed on-disk envelope rejected");
                     return;
                 }
                 if !self.pending_envelopes.holds(&block_root) {
+                    let envelope = SignedExecutionPayloadEnvelopeView::message(data);
+                    let payload = ExecutionPayloadEnvelopeView::payload(envelope);
                     let slot = ExecutionPayloadView::slot_number(payload);
                     let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Disk };
                     let pending = Pending { read: acquired, meta };
