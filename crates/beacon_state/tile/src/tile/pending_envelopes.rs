@@ -1,146 +1,177 @@
 use flux::spine::SpineProducers;
-use rustc_hash::FxHashMap;
 use silver_beacon_state_data::{B256, Slot};
-use silver_common::{BlockSource, SyncNeed, TRead, hex32};
+use silver_common::{
+    BlockSource, Pending, SyncNeed, TRead, Waiting, hex32,
+    ssz_view::{
+        ExecutionPayloadEnvelopeView as Envelope,
+        SignedExecutionPayloadEnvelopeView as SignedPayload,
+    },
+};
 
-use super::{Producers, root_map};
+use super::Producers;
 
 /// Slots a signed envelope waits for its block, its own included. A block
 /// later than that has its envelope fetched by root, like any other.
 pub(super) const BLOCK_WAIT_SLOTS: Slot = 2;
 
-pub(super) struct ParkedEnvelope {
-    pub(super) read: TRead,
-    pub(super) kind: ParkedKind,
+/// Each wait is keyed by the envelope's block root. An envelope passes its
+/// block's checks between `BlockImported` and `Verdict`; only the last release
+/// marks its payload verified.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum EnvelopeBlocker {
+    BlockImported(B256),
+    Verdict(B256),
+    ColumnsAvailable(B256),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum ParkedKind {
-    /// Its block is unknown, and only its signature is checked: the signer
-    /// can still put a body the bid does not commit to under it.
-    Signed {
-        slot: Slot,
-        builder_index: u64,
-    },
+impl EnvelopeBlocker {
+    const ALL: [fn(B256) -> Self; 3] = [Self::BlockImported, Self::Verdict, Self::ColumnsAvailable];
+
+    fn root(self) -> B256 {
+        match self {
+            Self::BlockImported(root) | Self::Verdict(root) | Self::ColumnsAvailable(root) => root,
+        }
+    }
+}
+
+pub(super) struct EnvelopeMeta {
+    pub(super) slot: Slot,
+    pub(super) arrival: EnvelopeArrival,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum EnvelopeArrival {
+    /// Only its signature is checked before its block: the signer can still
+    /// put a body the bid does not commit to under it.
+    Gossip,
     /// Fetched by sync ahead of its block, so nothing is checked yet. Sync runs
     /// past the gossip wait window, and the parent's state that checks the
     /// signer is not built yet either.
-    Synced {
-        slot: Slot,
-    },
-    /// Verified against its block, awaiting the block's columns.
-    Verified,
-    FromDisk,
+    Rpc,
+    Disk,
+}
+
+impl EnvelopeArrival {
+    pub(super) fn source(self) -> BlockSource {
+        match self {
+            Self::Gossip => BlockSource::Gossip,
+            Self::Rpc | Self::Disk => BlockSource::Rpc,
+        }
+    }
+}
+
+impl From<BlockSource> for EnvelopeArrival {
+    fn from(source: BlockSource) -> Self {
+        match source {
+            BlockSource::Gossip | BlockSource::LocalGossip => Self::Gossip,
+            BlockSource::Rpc => Self::Rpc,
+        }
+    }
 }
 
 /// Announced only once the EL has not rejected it: consensus checks cannot tie
 /// the body to its block hash, so a forged body would otherwise be persisted
 /// and served.
-pub(super) struct UnverifiedEnvelope {
-    pub(super) read: TRead,
-    pub(super) source: BlockSource,
-    pub(super) slot: Slot,
-    pub(super) signature: [u8; 96],
-}
-
 pub(super) struct PendingEnvelopes {
-    parked: FxHashMap<B256, ParkedEnvelope>,
-    awaiting_verdict: FxHashMap<B256, UnverifiedEnvelope>,
-    cap: usize,
+    pub(super) waiting: Waiting<EnvelopeBlocker, EnvelopeMeta>,
 }
 
 impl PendingEnvelopes {
+    /// Sync fetches up to `cap` envelopes ahead of their blocks, and as many
+    /// imported ones can wait on their columns.
     pub(super) fn new(cap: usize) -> Self {
-        Self { parked: root_map(), awaiting_verdict: root_map(), cap }
+        Self { waiting: Waiting::new(2 * cap) }
     }
 
-    pub(super) fn await_verdict(&mut self, block_root: B256, envelope: UnverifiedEnvelope) {
-        self.awaiting_verdict.insert(block_root, envelope);
-    }
-
-    pub(super) fn take_verdict(&mut self, block_root: &B256) -> Option<UnverifiedEnvelope> {
-        self.awaiting_verdict.remove(block_root)
+    /// False when the buffer is full.
+    pub(super) fn park(
+        &mut self,
+        blocker: EnvelopeBlocker,
+        pending: Pending<EnvelopeMeta>,
+    ) -> bool {
+        if !self.waiting.park(blocker, pending) {
+            silver_log::warn!(
+                block = hex32(&blocker.root()),
+                ?blocker,
+                "pending-envelope buffer full; envelope dropped"
+            );
+            return false;
+        }
+        true
     }
 
     pub(super) fn awaits_verdict(&self, block_root: &B256) -> bool {
-        self.awaiting_verdict.contains_key(block_root)
+        !self.waiting.waiting_on(&EnvelopeBlocker::Verdict(*block_root)).is_empty()
     }
 
-    pub(super) fn drop_verdicts_unless(&mut self, keep: impl Fn(&B256) -> bool) {
-        self.awaiting_verdict.retain(|root, _| keep(root));
+    /// Passed its block's checks: the EL has it, or only its columns are left.
+    pub(super) fn checked(&self, block_root: &B256) -> bool {
+        self.awaits_verdict(block_root) ||
+            !self.waiting.waiting_on(&EnvelopeBlocker::ColumnsAvailable(*block_root)).is_empty()
+    }
+
+    pub(super) fn holds(&self, block_root: &B256) -> bool {
+        EnvelopeBlocker::ALL
+            .iter()
+            .any(|blocker| !self.waiting.waiting_on(&blocker(*block_root)).is_empty())
     }
 
     /// A signer publishes one envelope per slot, so a second root under the
     /// same signer and slot is the signer spamming, not a payload to keep.
     pub(super) fn admits_signed(&self, block_root: &B256, slot: Slot, builder_index: u64) -> bool {
-        let signed = ParkedKind::Signed { slot, builder_index };
-        !self.parked.contains_key(block_root) &&
-            !self.parked.values().any(|parked| parked.kind == signed)
-    }
-
-    /// False when the buffer is full.
-    pub(super) fn park(&mut self, block_root: B256, parked: ParkedEnvelope) -> bool {
-        debug_assert!(match parked.kind {
-            ParkedKind::Signed { slot, builder_index } => {
-                self.admits_signed(&block_root, slot, builder_index)
-            }
-            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
-        });
-        let has_room = self.parked.len() < self.cap || self.parked.contains_key(&block_root);
-        if !has_room {
-            silver_log::warn!(
-                block = hex32(&block_root),
-                cap = self.cap,
-                "pending-envelope buffer full; envelope dropped"
-            );
-            return false;
-        }
-        self.parked.insert(block_root, parked);
-        true
+        let same_signer = |pending: &Pending<EnvelopeMeta>| {
+            pending.meta.arrival == EnvelopeArrival::Gossip &&
+                pending.meta.slot == slot &&
+                signer(&pending.read) == Some(builder_index)
+        };
+        !self.holds(block_root) &&
+            !self.waiting.iter().any(|(blocker, waiting)| {
+                matches!(blocker, EnvelopeBlocker::BlockImported(_)) &&
+                    waiting.iter().any(same_signer)
+            })
     }
 
     pub(super) fn drop_signed_before(&mut self, oldest_slot: Slot) {
-        self.parked.retain(|_, parked| match parked.kind {
-            ParkedKind::Signed { slot, .. } => slot >= oldest_slot,
-            ParkedKind::Synced { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
+        self.waiting.retain(|blocker, pending| {
+            !matches!(blocker, EnvelopeBlocker::BlockImported(_)) ||
+                pending.meta.arrival != EnvelopeArrival::Gossip ||
+                pending.meta.slot >= oldest_slot
         });
     }
 
-    /// A block at or below the finalized slot is never imported, so its
-    /// synced envelope is never released.
+    /// A block at or below the finalized slot is never imported, so an
+    /// envelope synced or replayed ahead of it is never released.
     pub(super) fn drop_synced_through(&mut self, finalized_slot: Slot) {
-        self.parked.retain(|_, parked| match parked.kind {
-            ParkedKind::Synced { slot } => slot > finalized_slot,
-            ParkedKind::Signed { .. } | ParkedKind::Verified | ParkedKind::FromDisk => true,
+        self.waiting.retain(|blocker, pending| {
+            !matches!(blocker, EnvelopeBlocker::BlockImported(_)) ||
+                pending.meta.arrival == EnvelopeArrival::Gossip ||
+                pending.meta.slot > finalized_slot
         });
     }
 
-    pub(super) fn take(&mut self, block_root: &B256) -> Option<ParkedEnvelope> {
-        self.parked.remove(block_root)
+    /// Drops checked envelopes whose block left fork choice.
+    pub(super) fn drop_checked_unless(&mut self, keep: impl Fn(&B256) -> bool) {
+        self.waiting.retain(|blocker, _| {
+            matches!(blocker, EnvelopeBlocker::BlockImported(_)) || keep(&blocker.root())
+        });
     }
 
-    pub(super) fn holds(&self, block_root: &B256) -> bool {
-        self.parked.contains_key(block_root) || self.awaits_verdict(block_root)
-    }
-
-    /// A held envelope, parked or awaiting its EL verdict, needs no second
-    /// copy.
+    /// A held envelope needs no second copy.
     pub(super) fn request(&self, block_root: B256, slot: Slot, producers: &mut Producers) {
         if !self.holds(&block_root) {
             producers.produce(SyncNeed::missing_envelope(block_root, slot));
         }
     }
 
-    pub(super) fn drop_evicted(&mut self) {
-        self.parked.retain(|root, parked| {
-            let held = parked.read.buffer().is_ok();
-            if !held {
-                silver_log::error!(
-                    block = hex32(root),
-                    "parked envelope lapped in the tcache before its block arrived"
-                );
-            }
-            held
-        });
+    pub(super) fn awaiting_columns(&self) -> impl Iterator<Item = B256> + '_ {
+        self.waiting.iter().filter_map(|(blocker, _)| match blocker {
+            EnvelopeBlocker::ColumnsAvailable(root) => Some(*root),
+            EnvelopeBlocker::BlockImported(_) | EnvelopeBlocker::Verdict(_) => None,
+        })
     }
+}
+
+fn signer(read: &TRead) -> Option<u64> {
+    let (ssz, _) = read.buffer().ok()?;
+    Some(Envelope::builder_index(SignedPayload::message(ssz)))
 }

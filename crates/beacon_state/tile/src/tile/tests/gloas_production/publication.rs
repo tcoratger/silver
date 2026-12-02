@@ -1,5 +1,5 @@
 use silver_common::{
-    BroadcastValidation, LocalGossipFailure, ProposedPayload,
+    BroadcastValidation, LocalGossipFailure, Pending, ProposedPayload, Unblocked,
     ssz_view::SignedExecutionPayloadEnvelopeView,
 };
 
@@ -753,19 +753,70 @@ fn rejected_envelope_does_not_cover_its_slot() {
     assert!(u.rig.sync_needs().is_empty());
 }
 
+/// The EL does not need the columns, so it checks the payload while they
+/// arrive; the payload is verified only once both are in.
 #[test]
-fn verified_envelope_reaches_the_el_once_its_columns_arrive() {
+fn verified_envelope_reaches_the_el_before_its_columns_arrive() {
     let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
     let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
         SignedExecutionPayloadEnvelopeView::message(&signed),
     );
 
     assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
-    assert!(engine_requests(&mut rig.sink).is_empty(), "waits on columns");
-    assert!(rig.tile.pending_envelopes.holds(&root));
+    assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
+    assert!(rig.tile.pending_envelopes.awaits_verdict(&root));
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(rig.tile.pending_envelopes.holds(&root), "waits on columns");
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
 
     let slot = rig.proposal.slot;
     rig.tile.handle_data_columns_available(root, slot, &mut rig.adapter.producers);
-    assert!(matches!(engine_requests(&mut rig.sink)[..], [EngineReq::NewPayloadEnvelope(_)]));
-    assert!(rig.tile.pending_envelopes.awaits_verdict(&root));
+    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+}
+
+/// Columns that are available before the verdict end no wait: the verdict
+/// verifies the payload at once.
+#[test]
+fn columns_available_before_the_verdict_skip_the_column_wait() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
+    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&signed),
+    );
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+
+    let slot = rig.proposal.slot;
+    rig.tile.handle_data_columns_available(root, slot, &mut rig.adapter.producers);
+    assert!(rig.tile.pending_envelopes.awaits_verdict(&root), "the columns end no wait yet");
+
+    rig.new_payload_verdict(root, PayloadValidationStatus::Valid);
+    assert!(!rig.tile.pending_envelopes.holds(&root));
+    assert!(rig.tile.fork_choice.is_payload_verified(&root));
+}
+
+/// An envelope the ring overwrote while the EL checked it is fetched again,
+/// not marked verified with bytes nobody can read.
+#[test]
+fn envelope_lapped_awaiting_its_verdict_is_fetched_again() {
+    let (mut rig, signed, _) = ProductionRig::self_build_for_publication(1);
+    let root = *ExecutionPayloadEnvelopeView::beacon_block_root(
+        SignedExecutionPayloadEnvelopeView::message(&signed),
+    );
+    assert_eq!(rig.gossip_envelope(&signed), Feedback::Accept);
+    rig.sync_needs();
+
+    let verdict = EnvelopeBlocker::Verdict(root);
+    let lapped = rig.tile.pending_envelopes.waiting.unblock(&verdict).next();
+    let Some(Unblocked::Ready(Pending { meta, .. })) = lapped else { panic!("awaits its verdict") };
+    rig.tile.on_envelope_verdict(
+        root,
+        Unblocked::Lost(meta),
+        PayloadValidationStatus::Valid,
+        &mut rig.adapter.producers,
+    );
+
+    assert!(!rig.tile.fork_choice.is_payload_verified(&root));
+    let slot = rig.proposal.slot;
+    assert!(rig.sync_needs().contains(&SyncNeed::missing_envelope(root, slot)));
 }

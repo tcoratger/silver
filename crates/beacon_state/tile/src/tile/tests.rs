@@ -33,8 +33,8 @@ use silver_common::{ProducedBlock, SidecarBidRequest, SidecarBidResponse};
 use silver_config::EngineConfig;
 use silver_slashing::{Admission, Selection};
 use silver_ssz::ssz_view::{
-    EXECUTION_PAYLOAD_ENVELOPE_MIN, SYNC_SUBCOMMITTEE_BITS_SIZE, SyncCommitteeContributionView,
-    bitvector_word,
+    EXECUTION_PAYLOAD_ENVELOPE_MIN, EXECUTION_PAYLOAD_FIXED_GLOAS, SYNC_SUBCOMMITTEE_BITS_SIZE,
+    SyncCommitteeContributionView, bitvector_word,
 };
 
 #[cfg(feature = "ef_tests")]
@@ -43,7 +43,7 @@ use super::{
     block::{ParsedBlock, StagedBlock},
     block_production::Proposal,
     pending_blocks::{BlockBlocker, BlockSourceMsg, ORPHAN_TIMEOUT_SLOTS},
-    pending_envelopes::{ParkedEnvelope, ParkedKind, UnverifiedEnvelope},
+    pending_envelopes::{EnvelopeArrival, EnvelopeBlocker, EnvelopeMeta},
     shuffling_cache::ShufflingRequest,
     *,
 };
@@ -869,16 +869,14 @@ impl HeadRig {
 
     /// An envelope as gossip hands it to the EL, its verdict outstanding.
     fn envelope_awaiting_verdict(&mut self, block_root: B256, slot: Slot) {
-        let mut reservation = self.gossip.reserve(1, true).expect("reserve");
-        reservation.increment_offset(1);
+        let len = SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN;
+        let mut reservation = self.gossip.reserve(len, true).expect("reserve");
+        reservation.increment_offset(len);
         let read = self.tile.reader.acquire(reservation.read());
         self.gossip.loop_start();
-        self.tile.pending_envelopes.await_verdict(block_root, UnverifiedEnvelope {
-            read,
-            source: BlockSource::Gossip,
-            slot,
-            signature: [0; 96],
-        });
+        let meta = EnvelopeMeta { slot, arrival: EnvelopeArrival::Gossip };
+        let verdict = EnvelopeBlocker::Verdict(block_root);
+        self.tile.pending_envelopes.park(verdict, silver_common::Pending { read, meta });
     }
 
     fn verdict(&mut self, block_root: B256, status: PayloadValidationStatus) {
@@ -2324,6 +2322,40 @@ fn rpc_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TC
     read
 }
 
+/// `rpc_envelope` with a payload's fixed part, which names its slot.
+fn replayable_envelope(producer: &mut TProducer, block_root: B256) -> silver_common::TCacheRead {
+    let payload = EXECUTION_PAYLOAD_FIXED_GLOAS;
+    let mut bytes = vec![0u8; SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN + payload];
+    bytes[0..4].copy_from_slice(&100u32.to_le_bytes());
+    let envelope_fixed = EXECUTION_PAYLOAD_ENVELOPE_MIN as u32;
+    bytes[100..104].copy_from_slice(&envelope_fixed.to_le_bytes());
+    bytes[104..108].copy_from_slice(&(envelope_fixed + payload as u32).to_le_bytes());
+    bytes[116..148].copy_from_slice(&block_root);
+    let read =
+        producer.write_with(bytes.len(), |buf| buf.copy_from_slice(&bytes)).expect("reserve");
+    producer.loop_start();
+    read
+}
+
+/// `rpc_envelope` under a signer.
+fn signed_envelope(
+    producer: &mut TProducer,
+    block_root: B256,
+    builder_index: u64,
+) -> silver_common::TCacheRead {
+    let mut bytes = vec![0u8; SIGNED_EXECUTION_PAYLOAD_ENVELOPE_MIN];
+    bytes[0..4].copy_from_slice(&100u32.to_le_bytes());
+    let envelope_fixed = EXECUTION_PAYLOAD_ENVELOPE_MIN as u32;
+    bytes[100..104].copy_from_slice(&envelope_fixed.to_le_bytes());
+    bytes[104..108].copy_from_slice(&envelope_fixed.to_le_bytes());
+    bytes[108..116].copy_from_slice(&builder_index.to_le_bytes());
+    bytes[116..148].copy_from_slice(&block_root);
+    let read =
+        producer.write_with(bytes.len(), |buf| buf.copy_from_slice(&bytes)).expect("reserve");
+    producer.loop_start();
+    read
+}
+
 /// Storage's backfill blocks ride the same response queue, and they are not
 /// ours: storage persists history. Importing one here spends a tcache
 /// acquire and a size check to reach a below-finality guard that discards
@@ -2391,7 +2423,7 @@ fn replayed_envelope_before_its_block_imports_parks() {
     seed_tile(&mut tile, 4, 10);
 
     let waiting_root = [0xE6u8; 32];
-    tile.replay_envelope(rpc_envelope(&mut rp, waiting_root), |_| {});
+    tile.replay_envelope(replayable_envelope(&mut rp, waiting_root), |_| {});
     assert!(tile.pending_envelopes.holds(&waiting_root));
 }
 
@@ -7620,10 +7652,10 @@ fn gloas_block_with_bid_commitments_imports_without_its_columns() {
 fn gloas_columns_available_releases_the_parked_envelope() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, mut adapter) = tile_with_producers(2);
-    let read = rpc_envelope(&mut rp, D_ROOT);
-    let parked =
-        ParkedEnvelope { read: forks.tile.reader.acquire(read), kind: ParkedKind::Verified };
-    forks.tile.pending_envelopes.park(D_ROOT, parked);
+    let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, D_ROOT));
+    let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Gossip };
+    let columns = EnvelopeBlocker::ColumnsAvailable(D_ROOT);
+    forks.tile.pending_envelopes.park(columns, silver_common::Pending { read, meta });
 
     forks.tile.handle_data_columns_available(D_ROOT, 2, &mut adapter.producers);
 
@@ -7637,12 +7669,18 @@ fn gloas_columns_available_releases_the_parked_envelope() {
 fn verified_envelope_parks_beside_a_signed_one_from_its_signer() {
     let mut forks = ThreeForks::new();
     let (_, _gp, mut rp, _spine, _adapter) = tile_with_producers(2);
-    let mut park = |root, kind| {
-        let read = forks.tile.reader.acquire(rpc_envelope(&mut rp, root));
-        forks.tile.pending_envelopes.park(root, ParkedEnvelope { read, kind });
+    // The signer is read from the parked bytes, so they must be in this ring.
+    let mut table = *forks.tile.reader.table();
+    table.set(rp.cache_ref());
+    forks.tile.reader = TCacheReader::new(table);
+    forks.tile.open_tcaches().unwrap();
+    let mut park = |blocker, root| {
+        let read = forks.tile.reader.acquire(signed_envelope(&mut rp, root, 7));
+        let meta = EnvelopeMeta { slot: 2, arrival: EnvelopeArrival::Gossip };
+        forks.tile.pending_envelopes.park(blocker, silver_common::Pending { read, meta });
     };
-    park(F2_ROOT, ParkedKind::Signed { slot: 2, builder_index: 7 });
-    park(D_ROOT, ParkedKind::Verified);
+    park(EnvelopeBlocker::BlockImported(F2_ROOT), F2_ROOT);
+    park(EnvelopeBlocker::ColumnsAvailable(D_ROOT), D_ROOT);
 
     let envelopes = &forks.tile.pending_envelopes;
     assert!(envelopes.holds(&F2_ROOT) && envelopes.holds(&D_ROOT));

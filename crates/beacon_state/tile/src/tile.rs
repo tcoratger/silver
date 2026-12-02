@@ -26,7 +26,7 @@ use silver_config::{PendingBounds, SyncingConfig};
 use silver_slashing::{Offence, SlashingDetection, SlashingPool};
 
 use crate::{
-    fork_choice::{ExecutionStatus, FORK_CHOICE_NODES_HINT, ForkChoice},
+    fork_choice::{ExecutionStatus, ForkChoice},
     ssz_hash, stf,
     tile::{
         attestation_pool::{AttestationPool, UnknownRootVotes},
@@ -42,7 +42,7 @@ use crate::{
         payload_attributes::PayloadAttributes,
         payload_execution_requests::PayloadExecutionRequests,
         pending_blocks::{PendingBlocks, StagedVerdict},
-        pending_envelopes::{BLOCK_WAIT_SLOTS, PendingEnvelopes},
+        pending_envelopes::{BLOCK_WAIT_SLOTS, EnvelopeBlocker, PendingEnvelopes},
         precomputed_epochs::PrecomputedEpochs,
         proposer_preparations::ProposerPreparations,
         seen_aggregates::SeenAggregates,
@@ -282,10 +282,6 @@ pub struct BeaconStateTile {
 }
 
 type Producers = <SilverSpine as FluxSpine>::Producers;
-
-fn root_map<V>() -> FxHashMap<B256, V> {
-    FxHashMap::with_capacity_and_hasher(FORK_CHOICE_NODES_HINT, Default::default())
-}
 
 impl BeaconStateTile {
     /// Builds the tile owning the checkpoint `state` (from
@@ -938,9 +934,10 @@ impl BeaconStateTile {
                     }
                     StagedVerdict::Kept => {}
                     StagedVerdict::NotStaged => {
-                        let envelope = self.pending_envelopes.take_verdict(&r.block_root);
-                        if let Some(envelope) = &envelope &&
-                            r.rejects_body()
+                        let verdict = EnvelopeBlocker::Verdict(r.block_root);
+                        let mut envelope = self.pending_envelopes.waiting.unblock(&verdict).next();
+                        if r.rejects_body() &&
+                            let Some(envelope) = envelope.take()
                         {
                             self.refetch_forged_envelope(r.block_root, envelope, producers);
                             return;
@@ -952,12 +949,7 @@ impl BeaconStateTile {
                             |event| producers.produce(event),
                         );
                         if let Some(envelope) = envelope {
-                            self.release_el_verified_envelope(
-                                r.block_root,
-                                envelope,
-                                r.status,
-                                producers,
-                            );
+                            self.on_envelope_verdict(r.block_root, envelope, r.status, producers);
                         }
                         if r.status == PayloadValidationStatus::Valid {
                             self.promote_unknown_root_votes(producers);
@@ -1121,7 +1113,12 @@ impl BeaconStateTile {
     }
 
     fn consume_shared(&mut self, adapter: &mut SpineAdapter<SilverSpine>) {
-        adapter.consume(|target: SyncUpdate, _producers| self.on_sync_update(target));
+        adapter.consume(|target: SyncUpdate, producers| {
+            self.on_sync_update(target);
+            if !self.da_required() {
+                self.release_envelopes_awaiting_columns(producers);
+            }
+        });
 
         adapter.consume(|m: RpcInbound, producers| self.on_rpc_inbound(m, producers));
 
