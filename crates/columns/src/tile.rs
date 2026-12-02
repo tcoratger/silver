@@ -1064,8 +1064,9 @@ mod tests {
         TCacheId, TCacheProducer, TCacheRead, TCacheReader, TProducer, block_root_fulu,
         column_util::SidecarIdentity,
         ssz_view::{
-            BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_GLOAS_MIN, DATA_COLUMN_SIDECAR_MIN,
-            DataColumnSidecarFuluView, NUMBER_OF_COLUMNS, SIGNED_BEACON_BLOCK_MIN,
+            BYTES_PER_CELL, BYTES_PER_KZG_PROOF, DATA_COLUMN_SIDECAR_GLOAS_MIN,
+            DATA_COLUMN_SIDECAR_MIN, DataColumnSidecarFuluView, NUMBER_OF_COLUMNS,
+            SIGNED_BEACON_BLOCK_MIN,
         },
         test_util::ShmemDir,
     };
@@ -1980,6 +1981,151 @@ mod tests {
         assert_eq!(chased, root);
         assert_eq!(columns, CUSTODY_COLUMNS, "column 3 waits on commitments nothing delivers");
         assert!(rig.tile.pending_columns.contains(&root), "parked, but not received");
+    }
+
+    /// A sidecar held past its hold leaves the received columns, so its
+    /// block's by-root request asks for it again.
+    #[test]
+    fn expired_pending_sidecar_is_owed_again() {
+        let mut rig = Rig::gloas(CUSTODY_COLUMNS);
+        let root = [5u8; 32];
+        rig.rpc_sidecar(&synth_gloas_sidecar(3, 42, root));
+        rig.turn();
+        rig.drain();
+        let held = CUSTODY_COLUMNS & !(1u128 << 3);
+        assert_eq!(rig.tile.tracker.not_received(&root, 42), held);
+
+        let epoch =
+            Duration::from_millis(rig.tile.spec.slot_duration_ms()) * SLOTS_PER_EPOCH as u32;
+        let after = |elapsed: Duration| Nanos(Nanos::now().0 + elapsed.as_nanos() as u64);
+        let Rig { tile, .. } = &mut rig;
+        tile.pending_columns.expire(after(epoch / 2), |meta| {
+            tile.tracker.forget(meta.block_root, meta.column_index)
+        });
+        assert!(tile.pending_columns.contains(&root), "held within the hold");
+        tile.pending_columns.expire(after(epoch + epoch / 2), |meta| {
+            tile.tracker.forget(meta.block_root, meta.column_index)
+        });
+        assert!(!tile.pending_columns.contains(&root), "dropped past the hold");
+        assert_eq!(tile.tracker.not_received(&root, 42), CUSTODY_COLUMNS);
+
+        rig.tile.handle_beacon_state_event(
+            block_received(BlockStage::AwaitData, root, 42),
+            &mut rig.conn.producers,
+        );
+        let out = rig.drain();
+        let [SyncNeed::Missing { columns, .. }] = out.missing[..] else {
+            panic!("expected one by-root chase, got {}", out.missing.len());
+        };
+        assert_eq!(columns, CUSTODY_COLUMNS, "the expired column is asked for");
+    }
+
+    /// Sidecars of two siblings wait on one parent. A retry before the parent
+    /// validates loses the lapped one and parks the other again, so each
+    /// child's validation asks only for the columns it does not hold.
+    #[test]
+    fn siblings_on_one_parent_chase_only_their_own_columns() {
+        const CASE: &str = "networking/gossip_data_column_sidecar/pyspec_tests/\
+                            gossip_data_column_sidecar__ignore_parent_not_seen";
+        let Some((sidecar, state)) = ef_sidecar(CASE) else { return };
+        let slot = DataColumnSidecarFuluView::slot(&sidecar);
+        let index = DataColumnSidecarFuluView::index(&sidecar);
+        let kept = util::block_root_from_sidecar(&sidecar);
+        let parent = *DataColumnSidecarFuluView::parent_root(&sidecar);
+        let lost_index = (index + 1) % NUMBER_OF_COLUMNS as u64;
+        let custody = (1u128 << index) | (1u128 << lost_index);
+        let mut rig = Rig::with_state(custody, reader_over(&state), fulu_from_genesis());
+        rig.tile.sync_state.set_sync_target(SyncUpdate::Following);
+        rig.tile.sync_state.update(status_ssz(0));
+
+        rig.gossip_sidecar(index, &sidecar);
+        let lost = [0x5A; 32];
+        let ssz = tcache_write(&mut rig.rpc_columns_p, &synth_fulu_sidecar(lost_index, slot));
+        let column = PendingColumn { sidecar: rig.tile.reader.acquire(ssz), source: rpc_source() };
+        let outcome = ColumnOutcome::AwaitParent {
+            parent_root: parent,
+            block_root: lost,
+            column_index: lost_index,
+            slot,
+        };
+        rig.tile.handle_column(outcome, column, false, None, &mut rig.conn.producers);
+        assert_eq!(rig.tile.pending_columns.len_of(&parent), 2);
+
+        let lapped = DataColumnCounters::PendingColumnsLapped.get();
+        lap_rpc_ring(&mut rig);
+        rig.drain();
+        rig.tile.release_pending_columns(parent, &mut rig.conn.producers);
+        assert!(DataColumnCounters::PendingColumnsLapped.get() > lapped, "one sidecar is lost");
+        assert_eq!(rig.tile.pending_columns.len_of(&parent), 1, "the intact one waits again");
+
+        for (child, owed) in [(lost, custody), (kept, 1u128 << lost_index)] {
+            rig.tile.handle_beacon_state_event(
+                block_received(BlockStage::AwaitData, child, slot),
+                &mut rig.conn.producers,
+            );
+            let out = rig.drain();
+            let [SyncNeed::Missing { root, columns, .. }] = out.missing[..] else {
+                panic!("expected one by-root chase, got {}", out.missing.len());
+            };
+            assert_eq!((root, columns), (child, owed));
+        }
+    }
+
+    /// A batched sidecar that cannot be checked at flush, or that fails its
+    /// proof, leaves the received columns and is asked for again.
+    #[test]
+    fn batched_sidecar_failing_at_flush_is_owed_again() {
+        let root = [6u8; 32];
+        for is_gloas in [true, false] {
+            let (mut rig, bytes) = if is_gloas {
+                // No block delivered its commitments.
+                (Rig::gloas(CUSTODY_COLUMNS), synth_gloas_sidecar(3, 42, root))
+            } else {
+                (Rig::new(CUSTODY_COLUMNS), unprovable_fulu_sidecar(3, 42))
+            };
+            let ssz = tcache_write(&mut rig.rpc_columns_p, &bytes);
+            let column =
+                PendingColumn { sidecar: rig.tile.reader.acquire(ssz), source: rpc_source() };
+            let outcome = ColumnOutcome::Record {
+                block_root: root,
+                column_index: 3,
+                slot: 42,
+                relay_eligible: false,
+            };
+            let disposition =
+                rig.tile.handle_column(outcome, column, is_gloas, None, &mut rig.conn.producers);
+            assert!(matches!(disposition, ColumnDisposition::Batched), "gloas {is_gloas}");
+            assert_eq!(rig.tile.tracker.not_received(&root, 42), CUSTODY_COLUMNS & !(1u128 << 3));
+
+            rig.tile.flush_kzg_batch(&mut rig.conn.producers);
+            let out = rig.drain();
+
+            assert_eq!(out.missing, [SyncNeed::missing_column(root, 42, 3)], "gloas {is_gloas}");
+            assert_eq!(rig.tile.tracker.not_received(&root, 42), CUSTODY_COLUMNS);
+            assert_eq!(out.misbehaviours, usize::from(!is_gloas), "only a bad proof is blamed");
+        }
+    }
+
+    fn rpc_source() -> ColumnSource {
+        ColumnSource {
+            stream_id: P2pStreamId::new(1, 0, StreamProtocol::DataColumnSidecarsByRange, true),
+            ssz_cache: SszCache::Rpc,
+            domain: None,
+            gossip_subnet: None,
+            recv_ts: IngestionTime::now(),
+        }
+    }
+
+    /// `synth_fulu_sidecar` with one blob of bytes that are no field or curve
+    /// elements, so its KZG check fails.
+    fn unprovable_fulu_sidecar(index: u64, slot: u64) -> Vec<u8> {
+        let mut buf = synth_fulu_sidecar(index, slot);
+        let commitments = DATA_COLUMN_SIDECAR_MIN + BYTES_PER_CELL;
+        let proofs = commitments + BYTES_PER_KZG_COMMITMENT;
+        buf.resize(proofs + BYTES_PER_KZG_PROOF, 0xAA);
+        buf[12..16].copy_from_slice(&(commitments as u32).to_le_bytes());
+        buf[16..20].copy_from_slice(&(proofs as u32).to_le_bytes());
+        buf
     }
 
     /// Gloas-layout sidecar with empty lists, for the checks before its block

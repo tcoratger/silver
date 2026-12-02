@@ -131,3 +131,61 @@ impl PendingColumns {
         self.waiting.waiting_on(key).len()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use silver_common::{
+        IngestionTime, P2pStreamId, StreamProtocol, TCache, TCacheId, TCacheProducer, TCacheReader,
+        TProducer, TReadMode,
+    };
+
+    use super::*;
+
+    /// Declared before the reader its reads point into.
+    struct Rig {
+        columns: PendingColumns,
+        producer: TProducer,
+        reader: TCacheReader,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let producer = TCache::producer(TCacheId::RpcColumns, 1 << 16);
+            let reader =
+                TCacheReader::single(producer.cache_ref(), "pending_columns", TReadMode::Sliding)
+                    .unwrap();
+            let hold = Duration::from_secs(384);
+            Self { columns: PendingColumns::new(hold), producer, reader }
+        }
+
+        fn park(&mut self, key: usize, gossip: bool) -> bool {
+            self.producer.loop_start();
+            let read = self.producer.write_with(8, |buf| buf.fill(0xAB)).expect("room");
+            let source = ColumnSource {
+                stream_id: P2pStreamId::new(1, 0, StreamProtocol::GossipSub, true),
+                ssz_cache: SszCache::Rpc,
+                domain: None,
+                gossip_subnet: gossip.then_some(0),
+                recv_ts: IngestionTime::now(),
+            };
+            let column = PendingColumn { sidecar: self.reader.acquire(read), source };
+            let mut root = [0u8; 32];
+            root[..8].copy_from_slice(&(key as u64).to_le_bytes());
+            self.columns.park(root, root, 0, column)
+        }
+    }
+
+    #[test]
+    fn fetched_sidecars_keep_a_full_fetch_ceiling_beside_gossip() {
+        let mut rig = Rig::new();
+        for key in 0..MAX_GOSSIP_KEYS {
+            assert!(rig.park(key, true), "gossip key {key}");
+        }
+        assert!(!rig.park(MAX_GOSSIP_KEYS, true), "gossip is at its quota");
+
+        for key in MAX_GOSSIP_KEYS..MAX_KEYS {
+            assert!(rig.park(key, false), "fetched key {key}");
+        }
+        assert!(!rig.park(MAX_KEYS, false), "every key is taken");
+    }
+}
